@@ -605,3 +605,119 @@ class SelfGraphLLM:
             run_id=self.run_id,
             **self.params,
         )
+
+
+# --- embeddings ------------------------------------------------------------------------------------------
+
+EMBED_BATCH = 100  # Gemini's batchEmbedContents takes at most 100 texts per request
+
+
+def embed_cache_key(model: str, text: str, params: Mapping[str, Any]) -> str:
+    blob = json.dumps({"embed": model, "input": text, "params": params}, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _embed_cache_path(key: str) -> Path:
+    return data_dir() / "embed_cache" / "llm" / key[:2] / f"{key}.json"
+
+
+def _embed_cache_get(key: str) -> list[float] | None:
+    try:
+        return [float(x) for x in json.loads(_embed_cache_path(key).read_text())["embedding"]]
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+        return None
+
+
+def _embed_cache_put(key: str, vector: Sequence[float]) -> None:
+    path = _embed_cache_path(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"embedding": list(vector)}, f)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _embedding_vectors(response: Any, n: int) -> list[list[float]]:
+    data = list(getattr(response, "data", None) or [])
+    if len(data) != n:
+        raise ValueError(f"embedding response has {len(data)} vectors for {n} inputs")
+
+    def field(item: Any, name: str) -> Any:
+        return item[name] if isinstance(item, Mapping) else getattr(item, name)
+
+    data.sort(key=lambda item: int(field(item, "index") or 0))
+    return [[float(x) for x in field(item, "embedding")] for item in data]
+
+
+def _embed_batch(
+    model: str, texts: list[str], params: dict[str, Any], client: dict[str, Any], run: str
+) -> Any:
+    estimate, _ = compute_cost(model, sum(len(t) // 3 + 1 for t in texts), 0)
+    _reserve(model, estimate)
+    try:
+        attempt = 0
+        while True:
+            if wait := _throttle_wait():
+                time.sleep(wait)
+            start = time.perf_counter()
+            try:
+                response = litellm.embedding(model=model, input=texts, **params, **client)
+            except Exception as exc:
+                delay = _backoff(exc, attempt)
+                if delay is None or attempt >= _max_retries():
+                    raise
+                attempt += 1
+                time.sleep(delay)
+                continue
+            latency = time.perf_counter() - start
+            break
+    except BaseException:
+        _settle(estimate, 0.0)
+        raise
+    usage = getattr(response, "usage", None)
+    tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    cost, list_cost = compute_cost(model, tokens, 0)
+    _settle(estimate, cost)
+    key = hashlib.sha256("".join(embed_cache_key(model, t, params) for t in texts).encode()).hexdigest()
+    _log(run, "embed", LLMResult("", model, tokens, 0, cost, list_cost, latency, False, key))
+    return response
+
+
+def embed(
+    texts: Sequence[str],
+    *,
+    model: str,
+    run_id: str | None = None,
+    batch_size: int = EMBED_BATCH,
+    **params: Any,
+) -> list[list[float]]:
+    """Embed `texts` with a litellm embedding model (e.g. ``gemini/gemini-embedding-2``).
+
+    Each text is cached on disk under ``data/embed_cache/llm/`` keyed by (model, text, params), so only
+    misses are sent, in batches of `batch_size`. Pricing, spend cap, throttle, 429 backoff and the call
+    log work as for `complete`; each sent batch logs one line with purpose ``embed``.
+    """
+    compute_cost(model, 0, 0)  # fail fast on an unpriced model
+    model_params, client = _split(params)
+    keys = [embed_cache_key(model, t, model_params) for t in texts]
+    out: list[list[float] | None] = [_embed_cache_get(k) for k in keys]
+    run = current_run_id(run_id)
+    if any(v is not None for v in out):
+        key = hashlib.sha256("".join(k for k, v in zip(keys, out, strict=True) if v).encode()).hexdigest()
+        _log(run, "embed", LLMResult("", model, 0, 0, 0.0, None, 0.0, True, key))
+    missing = [i for i, v in enumerate(out) if v is None]
+    for b in range(0, len(missing), max(1, batch_size)):
+        idx = missing[b : b + max(1, batch_size)]
+        batch = [texts[i] for i in idx]
+        response = _embed_batch(model, batch, model_params, client, run)
+        for i, vector in zip(idx, _embedding_vectors(response, len(batch)), strict=True):
+            _embed_cache_put(keys[i], vector)
+            out[i] = vector
+    vectors = [v for v in out if v is not None]
+    if len(vectors) != len(texts):
+        raise RuntimeError(f"{len(texts) - len(vectors)} embeddings missing after the call")
+    return vectors
