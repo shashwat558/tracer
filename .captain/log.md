@@ -19,3 +19,4 @@ Next action for you: review and merge PR #5 into main, then run /captain M2
 
 - 2026-12-13: M1 staging PR #5 merged by human (main fdc222c); TRA-2..5 moved to Done.
 - 2026-12-13: staging/m2-engine created (4e9fdee, plan). Slice 1 dispatched: TRA-6 (E1), TRA-7 (E4), TRA-8 (E5).
+- 2026-12-13: TRA-8 (E5) PR #6 review PASS (4-gram overlap with benchmark queries: 0), merged as 8ba40e1; staging green (70 tests). Merged before the rest of slice 1 since nothing else depends on it in this slice.
