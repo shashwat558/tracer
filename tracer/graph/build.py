@@ -8,6 +8,12 @@ a time, in corpus order (so the same articles always give the same graph). Extra
 concurrently (``--concurrency`` articles at once, each with SelfGraph's own
 per-chunk concurrency) and are cached per article, so a rebuild never pays for extraction twice.
 
+Entity resolution (E2, :mod:`tracer.graph.resolve`) is on by default: every article's extraction is
+fetched first (from the cache), one resolution plan is built over all of them (the LLM pair judge is
+cached), inserts use the plan's renames with SelfGraph ``resolver="exact"``, and the plan's alias,
+abbreviation and judge merges are applied afterwards with ``entities.merge`` (reversible ``EntityMerge``
+records). ``--no-resolve`` gives the E1 behaviour (SelfGraph's ``default`` resolver only).
+
 When the LLM quota runs out (``tracer.llm.QuotaExhausted``), the build stops starting new extractions,
 writes everything already extracted, prints how many articles remain and exits with code 75 (no
 traceback). The next run resumes from the cache. Stats and a from-cache rebuild target are E3 (TRA-10).
@@ -23,13 +29,28 @@ import os
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tracer.graph.extract import ExtractionFailed, ExtractRecord, extract_article, prompt_version
+from tracer.graph.extract import (
+    ExtractionFailed,
+    ExtractRecord,
+    article_text,
+    extract_article,
+    prompt_version,
+)
 from tracer.graph.facts import Resolver, identity, insert_args
+from tracer.graph.resolve import (
+    MAX_JUDGED,
+    LLMJudge,
+    apply_merges,
+    mentions_from,
+    plan_resolution,
+    plan_summary,
+)
 from tracer.ingest.articles import Article, load_articles
 from tracer.llm import QuotaExhausted, current_run_id, data_dir, resolve_model, runs_dir
 
@@ -142,6 +163,7 @@ async def build(
     extract: ExtractFn,
     concurrency: int = 4,
     resolve: Resolver = identity,
+    resolver: str = "default",
     done: set[str] | None = None,
     on_inserted: Callable[[str], None] | None = None,
 ) -> BuildReport:
@@ -186,7 +208,7 @@ async def build(
         for article, task in zip(todo, pending, strict=True):
             if (record := await task) is None:
                 continue
-            result = await graph.insert.text(**insert_args(article, record, resolve))
+            result = await graph.insert.text(**insert_args(article, record, resolve, resolver))
             report.warnings += len(getattr(result, "warnings", []) or [])
             if on_inserted is not None:
                 on_inserted(article.id)
@@ -197,6 +219,47 @@ async def build(
             task.cancel()
     report.wall_s = time.perf_counter() - start
     return report
+
+
+async def prefetch(
+    articles: Sequence[Article], extract: ExtractFn, concurrency: int = 4
+) -> dict[str, tuple[ExtractRecord, bool] | BaseException]:
+    """Run `extract` for every article first (resolution needs all extractions before any insert).
+
+    Each result is (record, from_cache) or the exception it raised. After a QuotaExhausted no new extraction
+    starts; the articles not started get that same exception, so :func:`build` reports the quota stop.
+    """
+    gate = asyncio.Semaphore(max(1, concurrency))
+    quota: list[QuotaExhausted] = []
+    out: dict[str, tuple[ExtractRecord, bool] | BaseException] = {}
+
+    async def one(article: Article) -> None:
+        async with gate:
+            if quota:
+                out[article.id] = quota[0]
+                return
+            try:
+                out[article.id] = await extract(article)
+            except QuotaExhausted as exc:
+                quota.append(exc)
+                out[article.id] = exc
+            except ExtractionFailed as exc:
+                out[article.id] = exc
+
+    await asyncio.gather(*(one(a) for a in articles))
+    return out
+
+
+def replay(results: dict[str, tuple[ExtractRecord, bool] | BaseException]) -> ExtractFn:
+    """An ExtractFn that returns (or raises) what :func:`prefetch` got."""
+
+    async def extract(article: Article) -> tuple[ExtractRecord, bool]:
+        got = results[article.id]
+        if isinstance(got, BaseException):
+            raise got
+        return got
+
+    return extract
 
 
 # --- CLI ------------------------------------------------------------------------------------------------
@@ -256,9 +319,36 @@ async def _run(args: argparse.Namespace) -> int:
             done = set()
         elif half := {a.id for a in articles} & half_written:
             log.warning("%d article(s) have a Source but no completion marker: inserting again", len(half))
-        report = await build(
-            articles, graph, extract=extract, concurrency=args.concurrency, done=done, on_inserted=ledger.mark
-        )
+        resolution: dict[str, Any] | None = None
+        if args.no_resolve:
+            report = await build(
+                articles,
+                graph,
+                extract=extract,
+                concurrency=args.concurrency,
+                done=done,
+                on_inserted=ledger.mark,
+            )
+        else:
+            fetched = await prefetch(articles, extract, args.concurrency)
+            records = [r[0] for r in fetched.values() if not isinstance(r, BaseException)]
+            judge = None if args.no_llm_judge else LLMJudge(run_id=run_id)
+            plan = await plan_resolution(
+                mentions_from(records),
+                texts={a.id: article_text(a) for a in articles},
+                judge=judge,
+                max_judged=args.max_judged,
+            )
+            report = await build(
+                articles, graph, extract=replay(fetched), resolve=plan, resolver="exact", done=done,
+                on_inserted=ledger.mark,
+            )  # fmt: skip
+            applied = await apply_merges(graph, plan)
+            resolution = {
+                **plan_summary(plan, run_id),
+                "graph_merges": dict(Counter(m.status for m in applied)),
+                "judge_quota": judge.quota if judge else None,
+            }
 
     stats = call_stats(run_id)
     out = {
@@ -277,6 +367,7 @@ async def _run(args: argparse.Namespace) -> int:
         "extract_s": round(report.extract_s, 1),
         "wall_s": round(report.wall_s, 1),
         "llm": stats,
+        "resolution": resolution,
         "projection": projection(report, stats, len(corpus)),
     }
     print(json.dumps(out, indent=2))
@@ -305,6 +396,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--concurrency", type=int, default=4, help="articles extracted at once")
     p.add_argument("--model", default=None, help="defaults to EXTRACT_MODEL")
     p.add_argument("--reinsert", action="store_true", help="insert articles already in the namespace again")
+    p.add_argument("--no-resolve", action="store_true", help="E1 behaviour: SelfGraph default resolver")
+    p.add_argument("--no-llm-judge", action="store_true", help="resolve without the LLM pair judge")
+    p.add_argument("--max-judged", type=int, default=int(os.environ.get("RESOLVE_MAX_JUDGED") or MAX_JUDGED))
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     logging.getLogger("LiteLLM").setLevel(logging.WARNING)

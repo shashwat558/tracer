@@ -5,8 +5,9 @@ Steps, in order:
 1. ``retype``: map every entity type onto ENTITY_TYPES (``Company`` -> ``Org``, SelfGraph's ``Thing``
    fallback -> ``Other``, ...). Ids derive from type + name, so ids and relation endpoints are rewritten
    and entities that now share an id are merged.
-2. ``resolve``: the entity-resolution seam (E2). Takes and returns an ``Extraction``; identity for now,
-   SelfGraph's built-in resolver runs at insert time.
+2. ``resolve``: the entity-resolution seam (E2). Takes and returns an ``Extraction``. Identity by default
+   (SelfGraph's ``default`` resolver runs at insert time); the build passes a
+   :class:`tracer.graph.resolve.ResolutionPlan`, which renames entities to canonical names.
 3. ``attach_quotes``: the relation pass puts a verbatim ``quote`` in each relation's properties. It moves
    to the relation's evidence with exact character offsets into the article text, and the evidence
    ``chunk_id`` is set to the stored chunk that contains it. A quote not found in the text is dropped
@@ -99,7 +100,7 @@ def retype(extraction: Extraction) -> Extraction:
             have.aliases = [a for a in have.aliases if a != have.name]
         else:
             merged[new_id] = EntityInput(type=new_type, name=ent.name, aliases=list(ent.aliases))
-    relations = _merge_relations(
+    relations = merge_relations(
         r.model_copy(
             update={
                 "from_entity": remap.get(r.from_entity, r.from_entity),
@@ -111,7 +112,7 @@ def retype(extraction: Extraction) -> Extraction:
     return Extraction(entities=list(merged.values()), relations=relations)
 
 
-def _merge_relations(relations: Iterable[RelationInput]) -> list[RelationInput]:
+def merge_relations(relations: Iterable[RelationInput]) -> list[RelationInput]:
     """Fold relations that share SelfGraph's id (endpoints + type), keeping all their evidence."""
     out: dict[str, RelationInput] = {}
     for rel in relations:
@@ -288,8 +289,14 @@ def scaffold(article: Article, extraction: Extraction, chunks: _Chunks) -> Extra
 # --- the mapping --------------------------------------------------------------------------------------------
 
 
-def insert_args(article: Article, record: ExtractRecord, resolve: Resolver = identity) -> dict[str, Any]:
-    """Keyword arguments for ``graph.insert.text(**args)`` for one article."""
+def insert_args(
+    article: Article, record: ExtractRecord, resolve: Resolver = identity, resolver: str = "default"
+) -> dict[str, Any]:
+    """Keyword arguments for ``graph.insert.text(**args)`` for one article.
+
+    ``resolver`` is SelfGraph's insert-time mode. With an E2 plan (:mod:`tracer.graph.resolve`) as
+    ``resolve`` the build passes ``"exact"``, so only the plan decides merges.
+    """
     if record.article_id != article.id:
         raise ValueError(f"extraction is for {record.article_id}, not {article.id}")
     text = article_text(article)
@@ -306,6 +313,6 @@ def insert_args(article: Article, record: ExtractRecord, resolve: Resolver = ide
             "category": article.category,
         },
         "facts": facts.model_dump(mode="json", exclude_none=True),
-        "resolver": "default",
+        "resolver": resolver,
         "redact": False,
     }
