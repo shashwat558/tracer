@@ -1,0 +1,6 @@
+[
+  {"title": "Alpha wins", "author": "Ann", "source": "Wire A", "published_at": "2023-10-01T14:00:29+00:00",
+   "category": "sports", "url": "https://a.example/alpha", "body": "Alpha won the match."},
+  {"title": "Beta launches", "author": null, "source": "Wire B", "published_at": "2023-11-02T08:30:00+05:30",
+   "category": "technology", "url": "https://b.example/beta", "body": "Beta launched a phone."}
+]

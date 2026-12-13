@@ -1,0 +1,17 @@
+{
+  "repo": "yixuantt/MultiHop-RAG",
+  "commit": "3dd4d4e79fc9843008b8f832da99086a82f1a805",
+  "note": "Last upstream commit that ships dataset/ (removed in 33d3ad09). Files are Git LFS objects, so they are fetched from media.githubusercontent.com; sha256 equals the LFS pointer oid.",
+  "files": {
+    "corpus.json": {
+      "url": "https://media.githubusercontent.com/media/yixuantt/MultiHop-RAG/3dd4d4e79fc9843008b8f832da99086a82f1a805/dataset/corpus.json",
+      "sha256": "20b61b5ab84de84a927420c5d265b7ec8d859ae49980699958a787ade9e4d28f",
+      "size": 6785567
+    },
+    "MultiHopRAG.json": {
+      "url": "https://media.githubusercontent.com/media/yixuantt/MultiHop-RAG/3dd4d4e79fc9843008b8f832da99086a82f1a805/dataset/MultiHopRAG.json",
+      "sha256": "03cfb4926461f868684903aadc8024447bdda5bb3f6804741424cce338515bff",
+      "size": 5171312
+    }
+  }
+}

@@ -4,7 +4,7 @@
 .PHONY: data graph eval eval-full report
 
 data:       ## F2: download MultiHop-RAG from the official repo and verify hashes
-	@echo "not implemented yet (F2)"; exit 1
+	cd .. && uv run python -m benchmark.download_data
 
 graph:      ## E3: rebuild the graph from data/extract_cache (no LLM spend when cached)
 	@echo "not implemented yet (E3)"; exit 1

@@ -1,0 +1,11 @@
+[
+  {"query": "Did Alpha win and Beta launch?", "answer": "Yes", "question_type": "comparison_query",
+   "evidence_list": [
+     {"title": "Alpha wins", "author": "Ann", "url": "https://a.example/alpha", "source": "Wire A",
+      "category": "sports", "published_at": "2023-10-01T14:00:29+00:00", "fact": "Alpha won."},
+     {"title": "Beta launches", "author": null, "url": "https://b.example/beta", "source": "Wire B",
+      "category": "technology", "published_at": "2023-11-02T08:30:00+05:30", "fact": "Beta launched."}
+   ]},
+  {"query": "Who is Gamma?", "answer": "Insufficient information.", "question_type": "null_query",
+   "evidence_list": []}
+]
