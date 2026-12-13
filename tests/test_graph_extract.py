@@ -341,7 +341,7 @@ async def test_half_written_article_is_inserted_again(tmp_path: Path) -> None:
     arts = [_article(i) for i in range(3)]
     ledger = Ledger(tmp_path / "ledger.jsonl")
     ledger.mark(arts[0].id)
-    ledger.mark("a_from_a_dropped_namespace")
+    ledger.mark(arts[2].id)  # stale: arts[2] has no Source (its namespace was dropped)
 
     class Rows:
         rows = [{"sid": f"source:{arts[0].id}"}, {"sid": f"source:{arts[1].id}"}]  # arts[1]: half-written
@@ -354,6 +354,7 @@ async def test_half_written_article_is_inserted_again(tmp_path: Path) -> None:
     graph.run_cypher = run_cypher  # type: ignore[attr-defined]
     done, half = await completed_articles(graph, "ns", ledger)
     assert (done, half) == ({arts[0].id}, {arts[1].id})
+    assert ledger.done() == {arts[0].id}  # the stale marker was pruned
 
     fake = FakeLLM()
 
@@ -411,3 +412,39 @@ def test_chunk_choice_prefers_a_chunk_holding_the_whole_quote() -> None:
     lo, hi = end0 - 5, end0 + 5  # starts in both chunks, ends only in the second
     assert chunks.chunk_at(lo) == chunks.ids[0]
     assert chunks.chunk_at(lo, hi) == chunks.ids[1]
+
+
+@pytest.mark.asyncio
+async def test_stale_marker_after_namespace_drop_never_vouches_for_a_new_source(tmp_path: Path) -> None:
+    """Marker for X survives a drop; prune runs; X then gets a half-written Source: X must be re-inserted."""
+    x = _article(7)
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    ledger.mark(x.id)  # from a build of a namespace that has since been dropped
+    sources: list[dict[str, Any]] = []
+
+    class Rows:
+        @property
+        def rows(self) -> list[dict[str, Any]]:
+            return sources
+
+    graph = FakeGraph()
+
+    async def run_cypher(query: str, params: dict[str, Any]) -> Rows:
+        return Rows()
+
+    graph.run_cypher = run_cypher  # type: ignore[attr-defined]
+
+    # The rebuild starts: the namespace has no Sources, so the ledger is pruned before any insert.
+    assert await completed_articles(graph, "ns", ledger) == (set(), set())
+    assert ledger.done() == set()
+    assert not list(tmp_path.glob(".tmp-*"))  # atomic rewrite left no temp file
+
+    # It crashes mid-insert of X: X's Source is written, its facts and marker are not.
+    sources.append({"sid": f"source:{x.id}"})
+    done, half = await completed_articles(graph, "ns", ledger)
+    assert (done, half) == (set(), {x.id})
+
+    report = await build([x], graph, extract=lambda a: ex.extract_article(a, llm=FakeLLM()), done=done,
+                         on_inserted=ledger.mark)  # fmt: skip
+    assert graph.inserted == [x.id] and report.skipped_existing == 0
+    assert await completed_articles(graph, "ns", ledger) == ({x.id}, set())

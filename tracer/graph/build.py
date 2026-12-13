@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -63,8 +64,10 @@ class Ledger:
     auto-commit and go in waves, with the Source in the first one, so a failed insert can leave a Source
     with no facts. The build skips an article only when it has a Source **and** a marker here, so a
     half-written article is inserted again (re-running the same facts reconciles, `docs/inserting.md`).
-    Lives in ``data/graph_ledger/<namespace>.jsonl``; a dropped namespace has no Sources, so stale
-    markers never cause a skip.
+    Lives in ``data/graph_ledger/<namespace>.jsonl``. The graph can lose sources the ledger still names
+    (``drop_namespace``, a rebuild), so every build first prunes the ledger to the Sources that exist
+    (:meth:`prune`, atomic rewrite) before any insert. Otherwise an old marker plus a new half-written Source
+    would look complete.
     """
 
     def __init__(self, path: Path) -> None:
@@ -85,6 +88,25 @@ class Ledger:
                 continue  # a torn last line from a crash is just not a marker
         return out
 
+    def prune(self, keep: set[str]) -> int:
+        """Drop markers whose article has no Source now; atomic rewrite. Returns how many were dropped."""
+        if not self.path.exists():
+            return 0
+        current = self.done()
+        kept = sorted(current & keep)
+        body = "".join(json.dumps({"article_id": a}) + "\n" for a in kept)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".tmp-", suffix=".jsonl")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(body)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+        return len(current) - len(kept)
+
     def mark(self, article_id: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a") as f:
@@ -101,8 +123,14 @@ async def existing_sources(graph: Any, namespace: str) -> set[str]:
 
 
 async def completed_articles(graph: Any, namespace: str, ledger: Ledger) -> tuple[set[str], set[str]]:
-    """(done, half_written): done has a Source and a completion marker; half_written has only a Source."""
+    """(done, half_written): done has a Source and a completion marker; half_written has only a Source.
+
+    Prunes the ledger to the existing Sources first, so markers left from a dropped namespace can never
+    vouch for a Source written later.
+    """
     sources = await existing_sources(graph, namespace)
+    if dropped := ledger.prune(sources):
+        log.info("pruned %d stale completion marker(s) for sources not in %s", dropped, namespace)
     done = sources & ledger.done()
     return done, sources - done
 
@@ -223,13 +251,11 @@ async def _run(args: argparse.Namespace) -> int:
     store = HydraDBStore(bolt, auth=("neo4j", os.environ["HYDRADB_TOKEN"]))
     async with SelfGraph(store, namespace=args.namespace, resolver="default") as graph:
         ledger = Ledger.for_namespace(args.namespace)
-        done: set[str] = set()
-        if not args.reinsert:
-            done, half_written = await completed_articles(graph, args.namespace, ledger)
-            if half := {a.id for a in articles} & half_written:
-                log.warning(
-                    "%d article(s) have a Source but no completion marker: inserting again", len(half)
-                )
+        done, half_written = await completed_articles(graph, args.namespace, ledger)  # prunes the ledger
+        if args.reinsert:
+            done = set()
+        elif half := {a.id for a in articles} & half_written:
+            log.warning("%d article(s) have a Source but no completion marker: inserting again", len(half))
         report = await build(
             articles, graph, extract=extract, concurrency=args.concurrency, done=done, on_inserted=ledger.mark
         )
