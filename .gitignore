@@ -23,3 +23,6 @@ web/dist/
 # misc
 .DS_Store
 .captain/worktrees/
+
+# Claude Code agent worktrees and local settings
+.claude/

@@ -1,0 +1,16 @@
+# Captain log: M1 Foundation
+
+- 2026-12-13: TRA-3 (F2) PR #1 review PASS (3 nits, noted in Linear), squash-merged to staging as 07f6934; staging green (19 tests, ruff, mypy). Merged before TRA-2 because slice 2 depends only on TRA-3.
+- 2026-12-13: captain fix e31d75c: test_settings no longer depends on a local .env.
+- 2026-12-13: TRA-2 (F1) PR #2 opened, in review. Slice 2 dispatched: TRA-4, TRA-5.
+- 2026-12-13: TRA-2 PR #2 PASS → a00d1d1; TRA-4 PR #3 PASS → 2e0debf; TRA-5 PR #4 PASS → 39d04e9. Staging green after each merge.
+- 2026-12-13: 51c00dc accidentally staged agent worktrees as gitlinks; 7c8fb2f untracks them and ignores .claude/.
+- 2026-12-13: Verification on 7c8fb2f (no staging URL until D1): make test 61 passed / 1 skipped; lint and typecheck clean; test-integration 1 passed; make data hash-verified; make splits byte-identical; chunker 16,045 chunks, 0 offset violations; make eval not implemented yet (V2).
+
+## Final report
+Milestone: M1 Foundation
+Staging PR: https://github.com/shashwat558/tracer/pull/5   Proovit: n/a (no staging URL until D1); 6/6 local verification checks passed, eval pending V2
+Merged: TRA-2, TRA-3, TRA-4, TRA-5
+Needs human: none
+Blocked / skipped: none
+Next action for you: review and merge PR #5 into main, then run /captain M2
