@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -42,6 +43,7 @@ INDEX_FORMAT = 1  # bump when index_text() or the cache layout changes
 DEFAULT_TOP_K = 8
 DEFAULT_DEPTH = 50
 DEFAULT_RERANK_DEPTH = 30
+EMBED_BLOCK = 1024  # texts per resumable embedding block
 
 
 def _env_bool(name: str) -> bool | None:
@@ -126,6 +128,18 @@ def _normalise(matrix: np.ndarray) -> np.ndarray:
     return (matrix / np.where(norms == 0, 1, norms)).astype(np.float32)
 
 
+def _save_npy(path: Path, matrix: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".npy")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            np.save(f, matrix)
+        os.replace(tmp, path)  # atomic: a killed build never leaves a half-written file
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def load_or_embed(
     embedder: Embedder,
     ids: Sequence[str],
@@ -133,39 +147,52 @@ def load_or_embed(
     *,
     cache_dir: Path | None,
     chunker: Mapping[str, Any],
+    block_size: int = EMBED_BLOCK,
 ) -> np.ndarray:
-    """Unit-normalised document embeddings, read from or written to the on-disk cache."""
-    path: Path | None = None
-    if cache_dir is not None:
-        key = embedding_cache_key(embedder.name, chunker, ids, texts)
-        path = cache_dir / "vector" / f"{_slug(embedder.name)}-{key[:16]}.npy"
-        if path.exists():
-            matrix = np.load(path)
-            if matrix.shape[0] == len(ids):
-                return np.asarray(matrix, dtype=np.float32)
+    """Unit-normalised document embeddings, read from or written to the on-disk cache.
+
+    Embeds in blocks of `block_size` texts and saves each block as it finishes, so a build that is
+    killed resumes where it stopped. The blocks are merged into one file at the end.
+    """
+    if cache_dir is None:
+        return _embed(embedder, list(texts), len(ids))
+    key = embedding_cache_key(embedder.name, chunker, ids, texts)
+    path = cache_dir / "vector" / f"{_slug(embedder.name)}-{key[:16]}.npy"
+    if path.exists():
+        matrix = np.load(path)
+        if matrix.shape[0] == len(ids):
+            return np.asarray(matrix, dtype=np.float32)
+    parts_dir = path.with_suffix(".parts")
     start = time.perf_counter()
+    blocks = []
+    for n, lo in enumerate(range(0, len(texts), block_size)):
+        part = parts_dir / f"{n:05d}.npy"
+        hi = min(lo + block_size, len(texts))
+        if part.exists() and (block := np.load(part)).shape[0] == hi - lo:
+            blocks.append(block)
+            continue
+        block = _embed(embedder, list(texts[lo:hi]), hi - lo)
+        _save_npy(part, block)
+        blocks.append(block)
+    matrix = np.concatenate(blocks).astype(np.float32) if blocks else np.zeros((0, 0), np.float32)
+    _save_npy(path, matrix)
+    meta = {
+        "model": embedder.name,
+        "chunker": dict(chunker),
+        "format": INDEX_FORMAT,
+        "chunks": len(ids),
+        "dim": int(matrix.shape[1]) if matrix.ndim == 2 else 0,
+        "embed_seconds_this_run": round(time.perf_counter() - start, 2),
+    }
+    path.with_suffix(".json").write_text(json.dumps(meta, indent=2))
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    return matrix
+
+
+def _embed(embedder: Embedder, texts: list[str], expected: int) -> np.ndarray:
     matrix = _normalise(embedder.embed_documents(texts)) if texts else np.zeros((0, 0), np.float32)
-    if matrix.shape[0] != len(ids):
-        raise ValueError(f"embedder returned {matrix.shape[0]} vectors for {len(ids)} texts")
-    if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".npy")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                np.save(f, matrix)
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
-        meta = {
-            "model": embedder.name,
-            "chunker": dict(chunker),
-            "format": INDEX_FORMAT,
-            "chunks": len(ids),
-            "dim": int(matrix.shape[1]) if matrix.ndim == 2 else 0,
-            "embed_seconds": round(time.perf_counter() - start, 2),
-        }
-        path.with_suffix(".json").write_text(json.dumps(meta, indent=2))
+    if matrix.shape[0] != expected:
+        raise ValueError(f"embedder returned {matrix.shape[0]} vectors for {expected} texts")
     return matrix
 
 

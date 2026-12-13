@@ -130,6 +130,7 @@ def test_answer_prompt_has_system_evidence_and_question() -> None:
 
 def test_answer_output_schema_defaults() -> None:
     out = AnswerOutput.model_validate({"answer": "Yes"})
-    assert out.model_dump() == {"answer": "Yes", "path": [], "citations": [], "timeline": [], "superseded": []}
+    empty: dict[str, object] = {"path": [], "citations": [], "timeline": [], "superseded": []}
+    assert out.model_dump() == {"answer": "Yes", **empty}
     with pytest.raises(ValueError):
         AnswerOutput.model_validate({"citations": ["E1"]})

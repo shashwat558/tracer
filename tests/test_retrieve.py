@@ -14,7 +14,13 @@ from tracer.ingest.articles import Article
 from tracer.ingest.chunk import Chunk
 from tracer.retrieve.bm25 import BM25Index, tokenize
 from tracer.retrieve.fusion import rrf_fuse
-from tracer.retrieve.vector import RetrieverConfig, VectorRetriever, build_retriever, index_text
+from tracer.retrieve.vector import (
+    RetrieverConfig,
+    VectorRetriever,
+    build_retriever,
+    index_text,
+    load_or_embed,
+)
 
 DIM = 64
 
@@ -259,3 +265,34 @@ def test_build_retriever_uses_shared_chunker_and_caches_embeddings(tmp_path: Pat
     # different chunker settings -> different cache key -> embedded again
     build_retriever(ARTICLES, embedder=emb, config=cfg, cache_dir=tmp_path, min_tokens=50)
     assert emb.document_calls == 2
+
+
+class FlakyEmbedder(FakeEmbedder):
+    """Fails on its Nth call to embed_documents, like a build killed halfway."""
+
+    def __init__(self, fail_on: int) -> None:
+        super().__init__()
+        self.fail_on = fail_on
+
+    def embed_documents(self, texts: Sequence[str]) -> np.ndarray:
+        if self.document_calls + 1 == self.fail_on:
+            self.document_calls += 1
+            raise RuntimeError("killed")
+        return super().embed_documents(texts)
+
+
+def test_interrupted_embedding_resumes_from_saved_blocks(tmp_path: Path) -> None:
+    ids = [c.chunk_id for c in CHUNKS]
+    texts = [c.text for c in CHUNKS]
+    chunker = {"chunker": "test"}
+    flaky = FlakyEmbedder(fail_on=3)
+    with pytest.raises(RuntimeError, match="killed"):
+        load_or_embed(flaky, ids, texts, cache_dir=tmp_path, chunker=chunker, block_size=2)
+    assert flaky.document_calls == 3  # two blocks saved, the third failed
+
+    resumed = FakeEmbedder()
+    matrix = load_or_embed(resumed, ids, texts, cache_dir=tmp_path, chunker=chunker, block_size=2)
+    assert resumed.document_calls == 1  # only the missing block
+    assert matrix.shape == (len(CHUNKS), DIM)
+    np.testing.assert_allclose(np.linalg.norm(matrix, axis=1), 1.0, rtol=1e-5)
+    assert not list((tmp_path / "vector").glob("*.parts"))  # parts cleaned up after the merge
