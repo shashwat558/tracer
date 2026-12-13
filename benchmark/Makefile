@@ -9,8 +9,11 @@ data:       ## F2: download MultiHop-RAG from the official repo and verify hashe
 splits:     ## F3: write splits/dev100.json + splits/holdout.json (seeded, stratified; needs `make data`)
 	cd .. && uv run python -m benchmark.make_splits
 
-graph:      ## E3: rebuild the graph from data/extract_cache (no LLM spend when cached)
-	@echo "not implemented yet (E3)"; exit 1
+graph:      ## E1: build the graph (cached extraction). LIMIT=20 for a sample, FULL=1 for all 609; NS=namespace
+	@if [ -z "$(LIMIT)" ] && [ "$(FULL)" != "1" ]; then \
+		echo "set LIMIT=N (sample) or FULL=1 (all articles; uncached ones spend LLM quota)"; exit 2; fi
+	cd .. && uv run python -m tracer.graph.build $(if $(LIMIT),--limit $(LIMIT)) $(if $(NS),--namespace $(NS))
+	@# E3 (TRA-10) adds stats and the from-cache rebuild report
 
 eval:       ## V2: dev100, all systems (cached)
 	@echo "not implemented yet (V2)"; exit 1

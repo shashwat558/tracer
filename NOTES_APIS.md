@@ -75,6 +75,16 @@ async with SelfGraph(store, namespace="tracer", schema=..., llm=..., contradicti
 - **LLM client injection (key for cost logging):** `llm=` accepts any object with `async generate(*, system, user, output) -> output-model`. SelfGraph calls it once per pass (entities, relations, preferences, decisions) per chunk. **Plan:** pass a thin adapter over `tracer/llm.py`, so every extraction call is cached and logged. `prompts=` and `instructions=` override the per-pass prompts. Output models: `EntitiesOut`, `RelationsOut`, `PreferencesOut`, `DecisionsOut`, all importable from `selfgraph`.
 - `insert.sync({source_id: text})` re-extracts only changed sources. Useful for live mode.
 
+### Extraction we drive ourselves (E1, `tracer/graph/extract.py`)
+- `LLMExtractor(llm, instructions=, llm_tasks=, source_id=)` and `.extract(ParsedDocument(text=, media_type="text/plain", metadata={}))` → `Extraction` (public, `docs/inserting.md` "Your own client or extractor"). We run it ourselves so its output can be cached per article, then pass it as `insert.text(..., facts=)`.
+- **Switching passes off:** `llm_tasks={"preferences": {"enabled": False}, "decisions": {"enabled": False}}` makes `extraction_models` return `None` for those passes, so no call is made (`selfgraph/llm/tasks.py` `extraction_models`, `extraction/extractor.py` `extract`). Only entities + relations run: 2 calls per chunk.
+- **The extractor swallows client errors:** any exception from `generate` except `ExtractionError`/`SetupError` becomes an `extraction_partial_failure` warning (`extractor.py` `run`). Our wrapper remembers a `QuotaExhausted` and re-raises it after `extract` returns; any partial failure means the article is not cached.
+- `LLMExtractor.settings()` returns each pass's rendered prompts (used to version the extract cache). `pop_warnings()` returns the run's warnings.
+- **Chunk ids:** with `source_id`, each extracted item's evidence is `{source_id, chunk_id}` where `chunk_id = ids.chunk_id(ids.source_version_id(source_id, ids.content_hash(text_bytes)), index)` over `extraction.chunk_text(text)` (`selfgraph/ids.py`). `insert.text` hashes the text after `ids.normalize_source_text` (CRLF/CR → LF, no BOM) and **after redaction**, so we normalise first and pass `redact=False` (public news text; masking would change the hash and every chunk id). `count_tokens` uses tiktoken when its encoding loads, else an estimate, so chunking can differ between machines: the cache stores chunk spans and `facts.py` re-points evidence by offset.
+- `selfgraph.ids.entity_id(type, name)` / `relation_id(from, type, to)`: the id rules, used when we retype entities.
+- Entity `aliases`, explicit entity `id` and `properties` in `facts=`; relation `evidence` items take `quote`, `start_offset`, `end_offset` (character offsets into the source text) (`selfgraph/models.py` `EvidenceInput`).
+- `run_cypher("MATCH (s:Source) WHERE s.ns = $ns RETURN s.sid AS sid", ...)` lists the sources in a namespace (`s.sid` = `source:<source_id>`), used by the build to skip articles already inserted. Verified on HydraDB 0.5.0.
+
 ### Entity resolution (`docs/resolution.md`)
 - Modes: `exact` | `default` (id, external id, name or alias match) | `fuzzy` (adds lexical similarity ≥ 0.92, same type) | `llm` (adds LLM confirmation of pairs in a similarity band).
 - Merges are recorded and reversible (`EntityMerge`). A `Thing`-typed candidate can fold into a typed entity.
@@ -104,8 +114,28 @@ async with SelfGraph(store, namespace="tracer", schema=..., llm=..., contradicti
 
 ## 3. Things we design around
 
-1. **Article → publisher edge.** `PUBLISHED_BY` is not a SelfGraph concept. Plan: keep publisher, date and url in `Source` metadata, plus a `Publisher` entity with a `PUBLISHED` relation per article entity mention. Settled in E1.
-2. **`Article -[:MENTIONS]-> Entity`.** SelfGraph links facts to chunks through `Evidence`; it has no plain "mentions" edge for entities without relations. Plan: E1 checks whether every extracted entity gets evidence, and if not, adds a `MENTIONED_IN` relation from the entity to an `Article` entity.
+1. **Article → publisher edge. Settled in E1 (TRA-6).** Each article is a SelfGraph source
+   (`source_id` = article id, `metadata` = title, source (publisher), url, category) **and** an `Article`
+   entity with explicit id `article:<article_id>`, name = title, properties `article_id, title, source,
+   url, category, published_at`. The publisher is an `Org` entity (`org:<publisher>`, so an article that
+   names its own publisher links to the same node) and `article:<id> -[PUBLISHED_BY]-> org:<publisher>`
+   with source-level evidence. `Source` cannot be an entity type: it is one of SelfGraph's reserved node
+   labels (`selfgraph/_serde.py` `LABELS`, checked by `_ops._validate_entity_identity`).
+2. **`Article -[:MENTIONS]-> Entity`. Settled in E1.** Verified on HydraDB: every entity in `facts=` gets
+   a source-level `Evidence` node (`target_id` = entity id, no chunk), but no edge, so an entity with no
+   relation is unreachable by traversal. Safety net: for each extracted entity with **no relation in that
+   article**, add `article:<id> -[MENTIONS]-> <entity>`, with evidence quoting the first passage that names
+   it (exact `quote`, `start_offset`/`end_offset`, `chunk_id`). Entities that have relations get no
+   MENTIONS edge (no hub). Code: `tracer/graph/facts.py` `scaffold`.
+
+   Final E1 schema (HydraDB layout as in section 2):
+   | Kind | Shape |
+   |---|---|
+   | Source | one per article: `Source` → `SourceVersion` → `Chunk`s (SelfGraph's 512-token chunks); `event_time` = `published_at`; metadata `title, source, url, category` |
+   | Entity types | `Person`, `Org`, `Product`, `Event`, `Location`, `Other` (extracted), plus `Article` (ours) |
+   | Relations | extracted `SCREAMING_SNAKE_CASE` verbs (e.g. `CEO_OF`, `ACQUIRED`), plus `PUBLISHED_BY` (Article → Org) and `MENTIONS` (Article → orphan entity) |
+   | Valid time | relation `event_time` = the date the text gives, else the insert's `event_time` (`published_at`) |
+   | Evidence | per relation: `{source_id, chunk_id, quote, start_offset, end_offset}`; `text[start:end] == quote` |
 3. **MSpaths sees retired versions.** Filter on the client (see above).
 4. **One writer per database.** Graph build runs extraction concurrently, with writes in one SelfGraph process.
 5. **No list parameters in procedures.** Inline escaped string literals using the escaping recipe in `USING-HYDRADB.md` (escape backslashes first), applied only to graph-derived ids, never to raw user text.
