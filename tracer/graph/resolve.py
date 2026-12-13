@@ -237,6 +237,9 @@ class JudgeStats:
     same: int = 0
     skipped_over_cap: int = 0
     refused: int = 0  # merges (any rule) refused because they would join distinct names
+    unanswered: int = (
+        0  # pairs under the cap with no verdict (judge quota or a skipped batch): plan incomplete
+    )
 
 
 @dataclass
@@ -737,6 +740,8 @@ async def plan_resolution(
     merges: list[Merge] = []
     abbrev = _acronym_merges(nodes_by_type, acronyms)
     shared, ambiguous = _alias_merges(nodes_by_type, claims, articles)
+    # An entity *named* by an ambiguous alias ("Baltimore" as an Org) joins no claimant by the alias rule.
+    shared = [mg for mg in shared if (mg.type, mg.a) not in ambiguous and (mg.type, mg.b) not in ambiguous]
     for mg in [*abbrev, *shared]:
         a, b = (mg.type, mg.a), (mg.type, mg.b)
         if a in uf.parent and b in uf.parent and uf.union(a, b):
@@ -760,6 +765,7 @@ async def plan_resolution(
         context = {n: _context(n, keys_of, surface, articles, texts) for n in sides}
         verdicts = await judge(pairs, names, context)
         stats.judged = len(pairs)
+        stats.unanswered = sum(1 for p in pairs if p not in verdicts)
         stats.same = sum(1 for p in pairs if verdicts.get(p))
         for p in pairs:
             if verdicts.get(p) and uf.union((p.type, p.a), (p.type, p.b)):
@@ -860,6 +866,7 @@ def plan_summary(plan: ResolutionPlan, run_id: str | None = None) -> dict[str, A
             "said_same": j.same,
             "over_cap": j.skipped_over_cap,
             "merges_refused_as_distinct": j.refused,
+            "unanswered": j.unanswered,
         },
     }
     if run_id is not None:
@@ -880,14 +887,17 @@ def audit_markdown(
         header,
         "",
         f"{len(sample)} of {len(merged)} merged entities, sampled with seed {seed}. A merged entity is one "
-        "whose extracted names and aliases fold into one canonical entity. Rules: `normalise` (case, "
+        "whose extracted names fold into one canonical entity. Extracted aliases are listed apart; an "
+        "ambiguous alias (claimed by unrelated entities) is dropped before insert and links nothing. "
+        "Rules: `normalise` (case, "
         'punctuation, suffix, possessive, "The"), `abbreviation` (known variant table or initials), '
         "`alias` (shared extracted alias), `llm` (batched pair judge).",
         "",
         "Mark each row ok or wrong in the last column.",
         "",
-        "| # | Canonical | Type | Merged names and aliases | Rules | Mentions | Sample passage | ok? |",
-        "|---|---|---|---|---|---|---|---|",
+        "| # | Canonical | Type | Merged names | Aliases kept | Aliases dropped (ambiguous) | Rules "
+        "| Mentions | Sample passage | ok? |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for i, g in enumerate(sample, 1):
         passage = ""
@@ -898,12 +908,17 @@ def audit_markdown(
                     break
             if passage:
                 break
-        others = [s for s in g.surfaces if s != g.canonical]
+        names = [s for s in g.names if s != g.canonical]
+        aliases = [s for s in g.surfaces if s not in g.names]
+        dropped = [a for a in aliases if (g.type, normalize_name(a, g.type)) in plan.ambiguous_aliases]
+        kept = [a for a in aliases if a not in dropped and a != g.canonical]
         cells = [
             str(i),
             g.canonical,
             g.type,
-            "; ".join(others),
+            "; ".join(names),
+            "; ".join(kept),
+            "; ".join(dropped),
             ", ".join(g.rules) or NORMALISE,
             str(g.mentions),
             passage,

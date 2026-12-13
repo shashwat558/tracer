@@ -557,3 +557,106 @@ async def test_llm_judge_caches_verdicts_per_pair(fake_llm: list[dict[str, Any]]
     assert len(fake_llm) == 2 and judge.cached_pairs == 4
     assert fake_llm[1]["messages"][-1]["content"].count("type=") == 2
     assert set(out) == set(more)
+
+
+# --- build: the full plan or nothing, and stamps that say how a namespace was built --------------------
+
+
+async def _getty_extract(a: Any) -> Any:
+    """A cached-style record whose entities give the judge one candidate pair (Getty / Getty Images)."""
+    record, cached = await _extract(a)
+    ents = [{"type": "Org", "name": "Getty"}, {"type": "Org", "name": "Getty Images"}]
+    return record.model_copy(update={"extraction": {"entities": ents, "relations": []}}), cached
+
+
+class _StubJudge:
+    def __init__(self, *, quota: str | None) -> None:
+        self.quota_on_call = quota
+        self.quota: str | None = None
+        self.calls = 0
+
+    async def __call__(self, pairs: Sequence[Pair], names: Any, context: Any) -> dict[Pair, bool]:
+        self.calls += 1
+        self.quota = self.quota_on_call
+        return {}  # stopped before answering anything (quota), or its only batch was skipped
+
+
+@pytest.mark.parametrize(("quota", "code"), [("429 on a per-day quota", 75), (None, 1)])
+@pytest.mark.asyncio
+async def test_build_writes_nothing_when_the_judge_does_not_finish(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, quota: str | None, code: int
+) -> None:
+    from tracer.graph.build import Ledger, build_resolved, exit_code
+
+    arts = _build_env(monkeypatch, tmp_path)
+    graph, ledger, judge = _Graph(), Ledger(tmp_path / "ledger" / "ns.jsonl"), _StubJudge(quota=quota)
+    report, summary = await build_resolved(
+        arts, graph, extract=_getty_extract, ledger=ledger, existing=set(), judge=judge
+    )
+    assert judge.calls == 1 and summary is not None and summary["judge"]["unanswered"] == 1
+    assert report.inserted == 0 and report.remaining == 3 and exit_code(report) == code
+    assert (report.quota is not None) == (quota is not None) and report.judge_unanswered == 1
+    assert graph.calls == [] and graph.entities.merged == [] and ledger.plan_stamp() is None
+
+
+@pytest.mark.asyncio
+async def test_stale_stamp_is_deleted_when_the_namespace_is_empty(tmp_path: Path) -> None:
+    from tracer.graph.build import Ledger, completed_articles
+
+    ledger = Ledger(tmp_path / "ns.jsonl")
+    ledger.set_plan_stamp("old-plan", 20)
+
+    class Empty:
+        rows: list[dict[str, str]] = []
+
+    async def run_cypher(query: str, params: dict[str, Any]) -> Empty:
+        return Empty()
+
+    assert await completed_articles(SimpleNamespace(run_cypher=run_cypher), "ns", ledger) == (set(), set())
+    assert ledger.plan_stamp() is None
+
+
+@pytest.mark.asyncio
+async def test_resolved_and_unresolved_builds_never_share_a_namespace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tracer.graph.build import NO_RESOLVE, Ledger, PlanMismatch, build_resolved, build_unresolved
+
+    arts = _build_env(monkeypatch, tmp_path)
+    ids = {a.id for a in arts}
+    fetched: list[str] = []
+
+    async def counting_extract(a: Any) -> Any:
+        fetched.append(a.id)
+        return await _extract(a)
+
+    # --no-resolve into an empty namespace stamps it before inserting
+    ledger = Ledger(tmp_path / "ledger" / "e1.jsonl")
+    report = await build_unresolved(arts, _Graph(), extract=counting_extract, ledger=ledger, existing=set())
+    assert report.inserted == 3 and ledger.plan_stamp() == NO_RESOLVE
+
+    # a resolved build on it is refused before any extraction or judge call
+    fetched.clear()
+    judge = _StubJudge(quota=None)
+    with pytest.raises(PlanMismatch, match="without resolution"):
+        await build_resolved(
+            arts, _Graph(), extract=counting_extract, ledger=ledger, existing=ids, judge=judge
+        )
+    assert fetched == [] and judge.calls == 0
+
+    # ... and so is one on a non-empty namespace with no stamp at all, or with articles outside its set
+    unstamped = Ledger(tmp_path / "ledger" / "old.jsonl")
+    with pytest.raises(PlanMismatch, match="before plans were stamped"):
+        await build_resolved(arts, _Graph(), extract=counting_extract, ledger=unstamped, existing=ids)
+    with pytest.raises(PlanMismatch, match="outside"):
+        await build_resolved(arts[:1], _Graph(), extract=counting_extract, ledger=ledger, existing=ids)
+    assert fetched == []
+
+    # vice versa: --no-resolve on a namespace built with resolution
+    resolved = Ledger(tmp_path / "ledger" / "e2.jsonl")
+    _, summary = await build_resolved(arts, _Graph(), extract=_extract, ledger=resolved, existing=set())
+    assert summary is not None and resolved.plan_stamp() == summary["plan"]
+    graph = _Graph()
+    with pytest.raises(PlanMismatch, match="with entity resolution"):
+        await build_unresolved(arts, graph, extract=_extract, ledger=resolved, existing=ids)
+    assert graph.calls == [] and resolved.plan_stamp() == summary["plan"]
