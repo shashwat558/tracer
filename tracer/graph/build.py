@@ -56,11 +56,55 @@ class BuildReport:
         return self.total - self.skipped_existing - self.inserted
 
 
+class Ledger:
+    """Completion markers: one line per article, appended only after its ``insert.text`` returned.
+
+    A Source node alone does not prove an article was written: on HydraDB, SelfGraph writes are
+    auto-commit and go in waves, with the Source in the first one, so a failed insert can leave a Source
+    with no facts. The build skips an article only when it has a Source **and** a marker here, so a
+    half-written article is inserted again (re-running the same facts reconciles, `docs/inserting.md`).
+    Lives in ``data/graph_ledger/<namespace>.jsonl``; a dropped namespace has no Sources, so stale
+    markers never cause a skip.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    @classmethod
+    def for_namespace(cls, namespace: str) -> Ledger:
+        return cls(data_dir() / "graph_ledger" / f"{namespace}.jsonl")
+
+    def done(self) -> set[str]:
+        if not self.path.exists():
+            return set()
+        out: set[str] = set()
+        for line in self.path.read_text().splitlines():
+            try:
+                out.add(str(json.loads(line)["article_id"]))
+            except (ValueError, KeyError, TypeError):
+                continue  # a torn last line from a crash is just not a marker
+        return out
+
+    def mark(self, article_id: str) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a") as f:
+            f.write(json.dumps({"article_id": article_id}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+
 async def existing_sources(graph: Any, namespace: str) -> set[str]:
     """Source ids already in the namespace (NOTES_APIS.md: raw Cypher is not namespace-scoped)."""
     rows = await graph.run_cypher("MATCH (s:Source) WHERE s.ns = $ns RETURN s.sid AS sid", {"ns": namespace})
     sids = [str(r.get("sid") or "") for r in getattr(rows, "rows", rows)]
     return {sid.removeprefix("source:") for sid in sids if sid}  # sid is `source:<source_id>`
+
+
+async def completed_articles(graph: Any, namespace: str, ledger: Ledger) -> tuple[set[str], set[str]]:
+    """(done, half_written): done has a Source and a completion marker; half_written has only a Source."""
+    sources = await existing_sources(graph, namespace)
+    done = sources & ledger.done()
+    return done, sources - done
 
 
 async def build(
@@ -70,11 +114,16 @@ async def build(
     extract: ExtractFn,
     concurrency: int = 4,
     resolve: Resolver = identity,
-    skip: set[str] | None = None,
+    done: set[str] | None = None,
+    on_inserted: Callable[[str], None] | None = None,
 ) -> BuildReport:
-    """Extract concurrently, insert sequentially. Never raises QuotaExhausted: it is reported instead."""
+    """Extract concurrently, insert sequentially. Never raises QuotaExhausted: it is reported instead.
+
+    `done` holds article ids known to be fully written (Source present and completion marker); they are
+    skipped. `on_inserted(article_id)` runs after each ``insert.text`` returns, to record the marker.
+    """
     report = BuildReport(total=len(articles))
-    todo = [a for a in articles if a.id not in (skip or set())]
+    todo = [a for a in articles if a.id not in (done or set())]
     report.skipped_existing = len(articles) - len(todo)
     gate = asyncio.Semaphore(max(1, concurrency))
     stop = asyncio.Event()
@@ -111,6 +160,8 @@ async def build(
                 continue
             result = await graph.insert.text(**insert_args(article, record, resolve))
             report.warnings += len(getattr(result, "warnings", []) or [])
+            if on_inserted is not None:
+                on_inserted(article.id)
             report.inserted += 1
             log.info("inserted %s (%d/%d)", article.id, report.inserted, len(todo))
     finally:
@@ -171,8 +222,17 @@ async def _run(args: argparse.Namespace) -> int:
     bolt = os.environ.get("HYDRADB_BOLT_URI", "bolt://127.0.0.1:7687")
     store = HydraDBStore(bolt, auth=("neo4j", os.environ["HYDRADB_TOKEN"]))
     async with SelfGraph(store, namespace=args.namespace, resolver="default") as graph:
-        skip = await existing_sources(graph, args.namespace) if not args.reinsert else set()
-        report = await build(articles, graph, extract=extract, concurrency=args.concurrency, skip=skip)
+        ledger = Ledger.for_namespace(args.namespace)
+        done: set[str] = set()
+        if not args.reinsert:
+            done, half_written = await completed_articles(graph, args.namespace, ledger)
+            if half := {a.id for a in articles} & half_written:
+                log.warning(
+                    "%d article(s) have a Source but no completion marker: inserting again", len(half)
+                )
+        report = await build(
+            articles, graph, extract=extract, concurrency=args.concurrency, done=done, on_inserted=ledger.mark
+        )
 
     stats = call_stats(run_id)
     out = {
@@ -200,6 +260,12 @@ async def _run(args: argparse.Namespace) -> int:
             "Everything extracted so far is cached and inserted; re-run the same command to resume.",
             file=sys.stderr,
         )
+    return exit_code(report)
+
+
+def exit_code(report: BuildReport) -> int:
+    """0 = done, 1 = some articles failed extraction (a re-run retries them), 75 = quota: re-run to resume."""
+    if report.quota:
         return EXIT_QUOTA
     return 1 if report.failed else 0
 

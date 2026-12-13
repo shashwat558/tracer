@@ -148,10 +148,18 @@ class _Chunks:
             return self.cached[chunk_id]
         return self.spans[self.ids.index(chunk_id)] if chunk_id in self.ids else None
 
-    def chunk_at(self, offset: int) -> str | None:
-        """Id of the stored chunk holding this offset (chunks overlap: the first one wins)."""
-        for cid, (start, end) in zip(self.ids, self.spans, strict=True):
-            if start <= offset < end:
+    def chunk_at(self, offset: int, end: int | None = None) -> str | None:
+        """Id of the stored chunk holding [offset, end) whole, else the first one holding `offset`.
+
+        Chunks overlap, so a span near a boundary can sit in two: prefer one that contains all of it.
+        """
+        stop = offset + 1 if end is None else max(end, offset + 1)
+        pairs = list(zip(self.ids, self.spans, strict=True))
+        for cid, (lo, hi) in pairs:
+            if lo <= offset and stop <= hi:
+                return cid
+        for cid, (lo, hi) in pairs:
+            if lo <= offset < hi:
                 return cid
         return None
 
@@ -187,7 +195,7 @@ def _quoted(rel: RelationInput, chunks: _Chunks) -> RelationInput:
     start, end = found
     cited = EvidenceInput(
         source_id=chunks.article_id,
-        chunk_id=chunks.chunk_at(start),
+        chunk_id=chunks.chunk_at(start, end),
         quote=chunks.text[start:end],
         start_offset=start,
         end_offset=end,
@@ -201,7 +209,7 @@ def _rechunk(ev: EvidenceInput, chunks: _Chunks) -> EvidenceInput:
     span = chunks.span_of(ev.chunk_id)
     if span is None or ev.chunk_id in chunks.ids and chunks.spans[chunks.ids.index(ev.chunk_id)] == span:
         return ev
-    return ev.model_copy(update={"chunk_id": chunks.chunk_at(span[0])})
+    return ev.model_copy(update={"chunk_id": chunks.chunk_at(span[0], span[1])})
 
 
 def attach_quotes(extraction: Extraction, chunks: _Chunks) -> Extraction:
@@ -224,7 +232,7 @@ def _mention_evidence(article_id: str, ent: EntityInput, chunks: _Chunks) -> lis
             return [
                 EvidenceInput(
                     source_id=article_id,
-                    chunk_id=chunks.chunk_at(start),
+                    chunk_id=chunks.chunk_at(start, end),
                     quote=chunks.text[start:end],
                     start_offset=start,
                     end_offset=end,

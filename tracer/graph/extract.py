@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict
-from selfgraph import Extraction, ExtractionInstructions, LLMExtractor, ParsedDocument
+from selfgraph import Extraction, ExtractionError, ExtractionInstructions, LLMExtractor, ParsedDocument
 from selfgraph.extraction import chunk_text
 from selfgraph.ids import normalize_source_text
 
@@ -195,8 +195,8 @@ async def extract_article(
 ) -> tuple[ExtractRecord, bool]:
     """Return (record, from_cache). Runs SelfGraph's entity + relation passes only on a cache miss.
 
-    Raises QuotaExhausted (nothing cached for this article) and ExtractionFailed (some calls failed;
-    nothing cached, so the next run retries).
+    Raises QuotaExhausted (nothing cached for this article) and ExtractionFailed (some or all calls
+    failed, including SelfGraph's ExtractionError; nothing cached, so the next run retries).
     """
     name = resolve_model(model, "extract")
     prompt_ver = prompt_ver or prompt_version()
@@ -208,14 +208,25 @@ async def extract_article(
     extractor = make_extractor(guard, source_id=article.id)
     try:
         facts = await extractor.extract(ParsedDocument(text=text, media_type="text/plain", metadata={}))
-    except Exception:
+    except Exception as exc:
         if guard.quota is not None:
             raise guard.quota from None
+        if isinstance(exc, ExtractionError):  # e.g. every call failed: this article only, never the build
+            raise ExtractionFailed(f"{article.id}: {exc}") from exc
         raise
     if guard.quota is not None:
         raise guard.quota
-    warnings = [w.message for w in extractor.pop_warnings()]
-    failed = [w for w in warnings if "extraction failed on chunk" in w]
+    raw = extractor.pop_warnings()
+    warnings = [w.message for w in raw]
+    # A failed LLM call is an `extraction_partial_failure` warning whose message starts
+    # "<pass> extraction failed on chunk N" (selfgraph/extraction/extractor.py, LLMExtractor.extract, inner
+    # `run`). The same code also marks dropped items (e.g. a name over six words), which are not failures,
+    # so match the code and the message.
+    failed = [
+        w.message
+        for w in raw
+        if w.code == "extraction_partial_failure" and "extraction failed on chunk" in w.message
+    ]
     if failed:
         raise ExtractionFailed(f"{article.id}: {len(failed)} extraction call(s) failed; first: {failed[0]}")
 

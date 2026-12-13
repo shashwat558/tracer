@@ -69,3 +69,17 @@ async def test_async_429_raises_quota_exhausted(
     with pytest.raises(llm.QuotaExhausted):
         await llm.acomplete("hello", purpose="extract")
     assert waits == []
+
+
+def test_gemini_per_minute_429_is_retried_not_quota(fake: FakeLiteLLM) -> None:  # noqa: F811
+    body = (
+        '{"error": {"code": 429, "message": "You exceeded your current quota.", '
+        '"status": "RESOURCE_EXHAUSTED", '
+        '"details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaMetric": '
+        '"generativelanguage.googleapis.com/generate_content_free_tier_requests", "quotaId": '
+        '"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]}, '
+        '{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "34s"}]}}'
+    )
+    fake.replies = [litellm.RateLimitError(message=body, llm_provider="gemini", model=FREE), _response("ok")]
+    assert llm.complete("hello", purpose="extract").text == "ok"
+    assert fake.sleeps == [pytest.approx(34.5)]  # type: ignore[attr-defined]

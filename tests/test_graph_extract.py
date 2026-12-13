@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from selfgraph import EntitiesOut, RelationsOut
 
 from tracer.graph import extract as ex
-from tracer.graph.build import build, existing_sources
+from tracer.graph.build import EXIT_QUOTA, Ledger, build, completed_articles, existing_sources, exit_code
 from tracer.graph.facts import canonical_type, insert_args
 from tracer.ingest.articles import Article
 from tracer.llm import QuotaExhausted
@@ -279,7 +279,7 @@ async def test_build_extracts_concurrently_and_writes_sequentially() -> None:
         return await ex.extract_article(a, llm=fake)
 
     graph = FakeGraph()
-    report = await build(arts, graph, extract=extract, concurrency=3, skip={arts[0].id})
+    report = await build(arts, graph, extract=extract, concurrency=3, done={arts[0].id})
     assert sorted(graph.inserted) == sorted(a.id for a in arts[1:])
     assert (report.skipped_existing, report.extracted, report.inserted, report.remaining) == (1, 5, 5, 0)
 
@@ -333,3 +333,81 @@ async def test_build_writes_in_input_order_whatever_finishes_first() -> None:
     graph = FakeGraph()
     await build(arts, graph, extract=extract, concurrency=4)
     assert graph.inserted == [a.id for a in arts]
+
+
+@pytest.mark.asyncio
+async def test_half_written_article_is_inserted_again(tmp_path: Path) -> None:
+    """A Source without a completion marker (insert failed midway) is not treated as done."""
+    arts = [_article(i) for i in range(3)]
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+    ledger.mark(arts[0].id)
+    ledger.mark("a_from_a_dropped_namespace")
+
+    class Rows:
+        rows = [{"sid": f"source:{arts[0].id}"}, {"sid": f"source:{arts[1].id}"}]  # arts[1]: half-written
+
+    graph = FakeGraph()
+
+    async def run_cypher(query: str, params: dict[str, Any]) -> Rows:
+        return Rows()
+
+    graph.run_cypher = run_cypher  # type: ignore[attr-defined]
+    done, half = await completed_articles(graph, "ns", ledger)
+    assert (done, half) == ({arts[0].id}, {arts[1].id})
+
+    fake = FakeLLM()
+
+    async def extract(a: Article) -> tuple[ex.ExtractRecord, bool]:
+        return await ex.extract_article(a, llm=fake)
+
+    report = await build(arts, graph, extract=extract, done=done, on_inserted=ledger.mark)
+    assert graph.inserted == [arts[1].id, arts[2].id]
+    assert report.skipped_existing == 1 and report.remaining == 0
+    assert {arts[1].id, arts[2].id} <= ledger.done()
+
+
+@pytest.mark.asyncio
+async def test_marker_is_written_only_after_insert_returns(tmp_path: Path) -> None:
+    arts = [_article(0)]
+    ledger = Ledger(tmp_path / "ledger.jsonl")
+
+    class Failing(FakeGraph):
+        async def text(self, **kwargs: Any) -> Any:
+            raise RuntimeError("connection lost mid-insert")
+
+    async def extract(a: Article) -> tuple[ex.ExtractRecord, bool]:
+        return await ex.extract_article(a, llm=FakeLLM())
+
+    with pytest.raises(RuntimeError):
+        await build(arts, Failing(), extract=extract, on_inserted=ledger.mark)
+    assert ledger.done() == set()
+
+
+@pytest.mark.asyncio
+async def test_one_article_failing_every_call_does_not_abort_the_build() -> None:
+    arts = [_article(i) for i in range(3)]
+    good, bad = FakeLLM(), FakeLLM(RuntimeError("boom"))
+
+    async def extract(a: Article) -> tuple[ex.ExtractRecord, bool]:
+        return await ex.extract_article(a, llm=bad if a.id == arts[1].id else good)
+
+    graph = FakeGraph()
+    report = await build(arts, graph, extract=extract, concurrency=3)
+    assert report.failed == [arts[1].id]
+    assert graph.inserted == [arts[0].id, arts[2].id]
+    assert exit_code(report) == 1
+    report.quota = "429"
+    assert exit_code(report) == EXIT_QUOTA
+
+
+def test_chunk_choice_prefers_a_chunk_holding_the_whole_quote() -> None:
+    from tracer.graph.facts import _Chunks
+
+    text = " ".join(f"Sentence number {i} mentions Acme Corp and Jane Doe." for i in range(400))
+    chunks = _Chunks("a_x", text, [])
+    assert len(chunks.spans) >= 2
+    (_, end0), (start1, _) = chunks.spans[0], chunks.spans[1]
+    assert start1 < end0 - 10  # chunks overlap
+    lo, hi = end0 - 5, end0 + 5  # starts in both chunks, ends only in the second
+    assert chunks.chunk_at(lo) == chunks.ids[0]
+    assert chunks.chunk_at(lo, hi) == chunks.ids[1]
