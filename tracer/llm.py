@@ -42,6 +42,7 @@ DEFAULT_SPEND_CAP_USD = 5.0
 MAX_RETRIES = 6
 BASE_BACKOFF_S = 2.0
 MAX_BACKOFF_S = 120.0
+DEFAULT_MAX_RETRY_WAIT_S = 120.0  # a 429 asking for longer than LLM_MAX_RETRY_WAIT_S raises QuotaExhausted
 RETRYABLE_STATUS = (429, 503)
 # litellm client args: always passed through, never part of the cache key
 CLIENT_ARGS = frozenset({"api_key", "api_base", "base_url", "timeout", "extra_headers"})
@@ -57,6 +58,17 @@ class MissingPricingError(LookupError):
 
 class StructuredOutputError(ValueError):
     """The model's reply did not validate against the requested pydantic model."""
+
+
+class QuotaExhausted(RuntimeError):
+    """A 429 asked us to wait longer than LLM_MAX_RETRY_WAIT_S (or named a daily quota): stop, don't sleep.
+
+    Callers keep what they cached so far and resume on the next run.
+    """
+
+    def __init__(self, message: str, retry_after_s: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
 
 
 @dataclass(frozen=True)
@@ -309,11 +321,27 @@ def server_retry_delay(exc: BaseException) -> float | None:
     return None
 
 
+def max_retry_wait_s() -> float:
+    return float(os.environ.get("LLM_MAX_RETRY_WAIT_S") or DEFAULT_MAX_RETRY_WAIT_S)
+
+
 def _backoff(exc: BaseException, attempt: int) -> float | None:
-    """Seconds to wait before retrying, or None if the error is not a retryable 429/503."""
-    if _status(exc) not in RETRYABLE_STATUS:
+    """Seconds to wait before retrying, or None if the error is not a retryable 429/503.
+
+    Raises QuotaExhausted (chained to `exc`) for a 429 whose server delay exceeds LLM_MAX_RETRY_WAIT_S,
+    or that names a per-day quota (Gemini's `quotaId` ends in `PerDay`): waiting would not help.
+    """
+    status = _status(exc)
+    if status not in RETRYABLE_STATUS:
         return None
     wait = server_retry_delay(exc)
+    if status == 429:
+        cap = max_retry_wait_s()
+        if wait is not None and wait > cap:
+            msg = f"429 asks for a {wait:.0f}s wait, over LLM_MAX_RETRY_WAIT_S={cap:.0f}"
+            raise QuotaExhausted(msg, wait) from exc
+        if "PerDay" in str(exc):
+            raise QuotaExhausted("429 on a per-day quota", wait) from exc
     if wait is None:
         wait = min(BASE_BACKOFF_S * 2**attempt, MAX_BACKOFF_S) * (1 + random.random() * 0.25)
     return wait + 0.5  # small margin past the server's window
