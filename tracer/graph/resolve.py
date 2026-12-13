@@ -35,12 +35,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import random
 import re
 import sys
+import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
@@ -93,7 +95,7 @@ KNOWN_VARIANTS: dict[str, str] = {
     "nyc": "new york city",
     "ussr": "soviet union",
 }
-NO_VARIANT_TYPES = frozenset({"Person"})
+VARIANT_TYPES = frozenset({"Location", "Org"})  # "US" is a country or a government, not a product
 # Types where an all-caps name is usually an abbreviation of a longer name (not Person, not the Other bag).
 ACRONYM_TYPES = frozenset({"Org", "Location", "Event", "Product"})
 
@@ -131,9 +133,23 @@ def normalize_name(name: str, type: str) -> str:
     """
     etype = canonical_type(type)
     key = _base_key(name, etype)
-    if etype not in NO_VARIANT_TYPES:
+    if etype in VARIANT_TYPES:
         key = KNOWN_VARIANTS.get(key, key)
     return key
+
+
+def usable_alias(alias_key: str, name_key: str) -> bool:
+    """Whether an extracted alias may link entities (rule 3). Rejected:
+
+    - short fragments: at most two words with a bare number or a word of one or two letters ("Go 3",
+      "L.A.", "D-Backs"), which name many things;
+    - a multi-word tail of the name that drops its first word ("Laptop Go 3" of "Surface Laptop Go 3").
+      A one-word tail (a nickname or surname: "Braves", "Goff") is kept.
+    """
+    words, name = alias_key.split(), name_key.split()
+    if len(words) <= 2 and any(w.isdigit() or len(w) <= 2 for w in words):
+        return False
+    return not (2 <= len(words) < len(name) and name[-len(words) :] == words)
 
 
 def _initials(key: str, *, skip_stopwords: bool) -> str:
@@ -283,6 +299,19 @@ class ResolutionPlan:
         )
         return Extraction(entities=list(out.values()), relations=relations)
 
+    def fingerprint(self) -> str:
+        """A digest of everything that decides stored ids and merges: keys, canonical names, groups and
+        dropped aliases. Two plans with the same fingerprint write the same graph."""
+        blob = json.dumps(
+            {
+                "surface": sorted([*n, s] for n, s in self.surface.items()),
+                "parent": sorted([*n, *r] for n, r in self.parent.items()),
+                "ambiguous": sorted(list(n) for n in self.ambiguous_aliases),
+            },
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
     # --- groups ---------------------------------------------------------------------------------------------
 
     def root(self, node: Node) -> Node:
@@ -373,7 +402,8 @@ class ResolutionPlan:
 class _UnionFind:
     """Groups of nodes; the root is the best-ranked member. A union that would put two names SelfGraph's
     ``distinct_names`` tells apart into one group ("Chad Pennington" and "Cole Pennington", each joined to a
-    bare "Pennington") is refused, so merges never chain across distinct entities."""
+    bare "Pennington") is refused, so merges never chain across distinct entities. So is one that would join
+    two one-word names that are not :func:`_compatible` ("SMU" and "Mustangs", "Houston" and "Astros")."""
 
     def __init__(self, nodes: Iterable[Node], rank: Callable[[Node], Any]) -> None:
         self.parent = {n: n for n in nodes}
@@ -391,7 +421,10 @@ class _UnionFind:
         ra, rb = self.find(a), self.find(b)
         if ra == rb:
             return False
-        if any(distinct_names(x, y) for x in self.members[ra] for y in self.members[rb]):
+        pairs = [(x, y) for x in self.members[ra] for y in self.members[rb]]
+        if any(distinct_names(x, y) for x, y in pairs) or any(
+            not _compatible(x, y) for x, y in pairs if " " not in x and " " not in y
+        ):
             self.refused += 1
             return False
         keep, drop = (ra, rb) if self.rank(ra) >= self.rank(rb) else (rb, ra)
@@ -444,23 +477,73 @@ def judge_prompt(pairs: Sequence[Pair], names: dict[Node, str], context: dict[No
     return "Pairs:\n" + "\n".join(lines)
 
 
+def verdict_cache_path() -> Path:
+    return data_dir() / "resolve_cache" / "verdicts.json"
+
+
 class LLMJudge:
-    """Batched pair judge over :func:`tracer.llm.acomplete_json`: cached, logged and spend-capped."""
+    """Batched pair judge over :func:`tracer.llm.acomplete_json`: cached, logged and spend-capped.
+
+    Verdicts are also cached **per pair** (``data/resolve_cache/verdicts.json``), keyed on the model, the
+    system prompt and exactly what the judge sees for the pair (type, both names, both context lines). Only
+    pairs with no cached verdict are sent, batched in a stable order (type, then names), so adding articles
+    re-pays only the new or changed pairs. tracer/llm.py's response cache sits underneath as before.
+    """
 
     def __init__(self, *, model: str | None = None, run_id: str | None = None, batch_size: int = 25) -> None:
         self.model = model or os.environ.get("RESOLVE_MODEL") or resolve_model(None, "extract")
         self.run_id = current_run_id(run_id)
         self.batch_size = batch_size
         self.quota: str | None = None
+        self.cached_pairs = 0
+
+    def pair_key(self, pair: Pair, names: dict[Node, str], context: dict[Node, str]) -> str:
+        a, b = (pair.type, pair.a), (pair.type, pair.b)
+        blob = [
+            self.model,
+            JUDGE_SYSTEM,
+            pair.type,
+            names[a],
+            names[b],
+            context.get(a, ""),
+            context.get(b, ""),
+        ]
+        return hashlib.sha256(json.dumps(blob, ensure_ascii=False).encode()).hexdigest()
+
+    @staticmethod
+    def _load() -> dict[str, bool]:
+        try:
+            raw = json.loads(verdict_cache_path().read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+        return {str(k): bool(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+    @staticmethod
+    def _save(cache: dict[str, bool]) -> None:
+        path = verdict_cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(cache, f, sort_keys=True)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     async def __call__(
         self, pairs: Sequence[Pair], names: dict[Node, str], context: dict[Node, str]
     ) -> dict[Pair, bool]:
-        """Verdicts for the pairs, ``batch_size`` per call. On QuotaExhausted, returns what it has so far
-        (``self.quota`` is set; the next run asks the rest, earlier batches are cached)."""
-        out: dict[Pair, bool] = {}
-        for start in range(0, len(pairs), self.batch_size):
-            batch = pairs[start : start + self.batch_size]
+        """Verdicts for the pairs: cached ones first, the rest ``batch_size`` per call. On QuotaExhausted,
+        returns what it has so far (``self.quota`` is set; the next run asks only the rest)."""
+        cache = self._load()
+        keys = {p: self.pair_key(p, names, context) for p in pairs}
+        out = {p: cache[k] for p, k in keys.items() if k in cache}
+        self.cached_pairs = len(out)
+        todo = sorted((p for p in pairs if p not in out), key=lambda p: (p.type, names[(p.type, p.a)],
+                                                                          names[(p.type, p.b)]))  # fmt: skip
+        for start in range(0, len(todo), self.batch_size):
+            batch = todo[start : start + self.batch_size]
             try:
                 reply = await acomplete_json(
                     judge_prompt(batch, names, context),
@@ -480,6 +563,8 @@ class LLMJudge:
             for v in reply.verdicts:
                 if 0 <= v.id < len(batch):
                     out[batch[v.id]] = v.same
+                    cache[keys[batch[v.id]]] = v.same
+            self._save(cache)
         return out
 
 
@@ -611,7 +696,13 @@ async def plan_resolution(
     judge: PairJudge | None = None,
     max_judged: int = MAX_JUDGED,
 ) -> ResolutionPlan:
-    """Build the resolution plan. ``judge=None`` skips rule 4 (no LLM). Deterministic for a given input."""
+    """Build the resolution plan. ``judge=None`` skips rule 4 (no LLM). Deterministic for a given input.
+
+    Keys are global per type: every "Goff" (Person) in every article is one node before any merge, like
+    every "Apple" (Org). The same-article checks only decide whether such a one-word Person node may merge
+    into a fuller name; they never split it. A plan covers exactly the mentions it was built from, so the
+    build only inserts under a plan built from every target article (see tracer.graph.build).
+    """
     texts = texts or {}
     surface_counts: dict[Node, Counter[str]] = defaultdict(Counter)
     mention_count: Counter[Node] = Counter()
@@ -631,7 +722,7 @@ async def plan_resolution(
             acronyms.add(node)
         for alias in m.aliases:
             alias_node = (m.type, normalize_name(alias, m.type))
-            if alias_node != node:
+            if alias_node != node and usable_alias(alias_node[1], node[1]):
                 claims[alias_node].add(node)
     surface = {n: _pick_surface(n[1], n[0], c) for n, c in surface_counts.items()}
     nodes_by_type: dict[str, set[Node]] = defaultdict(set)
@@ -843,6 +934,8 @@ async def _run(args: argparse.Namespace) -> int:
     judge = None if args.no_llm else LLMJudge(model=args.model, run_id=run_id, batch_size=args.batch_size)
     plan = await plan_resolution(mentions_from(records), texts=texts, judge=judge, max_judged=args.max_judged)
     summary = {"articles": len(articles), "with_extraction": len(records), **plan_summary(plan, run_id)}
+    if judge is not None:
+        summary["judge"]["verdict_cache_hits"] = judge.cached_pairs
     if args.examples:
         summary["merges"] = [m.__dict__ for m in plan.merges]
     print(json.dumps(summary, indent=2))

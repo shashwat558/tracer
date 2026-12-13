@@ -14,6 +14,15 @@ cached), inserts use the plan's renames with SelfGraph ``resolver="exact"``, and
 abbreviation and judge merges are applied afterwards with ``entities.merge`` (reversible ``EntityMerge``
 records). ``--no-resolve`` gives the E1 behaviour (SelfGraph's ``default`` resolver only).
 
+Inserts only ever use a plan built from **every** target article's extraction: if any extraction is
+missing (quota or a failed call), nothing is inserted or merged and the build exits 75 (quota) or 1, to be
+re-run. A plan is not stable as articles are added (canonical names, ambiguous aliases and survivors
+change), and renames and merges made under an older plan are never repaired. So a namespace is built for
+one target set: the plan's fingerprint is stamped next to the ledger (``<namespace>.plan.json``) and the
+build refuses (exit 2) when the namespace holds articles outside the target set or was built under another
+plan. To grow ``--limit`` / ``--offset`` or change resolution, build into a fresh namespace (or drop the old
+one); ``--reinsert`` does not undo merges, so it does not help here.
+
 When the LLM quota runs out (``tracer.llm.QuotaExhausted``), the build stops starting new extractions,
 writes everything already extracted, prints how many articles remain and exits with code 75 (no
 traceback). The next run resumes from the cache. Stats and a from-cache rebuild target are E3 (TRA-10).
@@ -55,6 +64,7 @@ from tracer.ingest.articles import Article, load_articles
 from tracer.llm import QuotaExhausted, current_run_id, data_dir, resolve_model, runs_dir
 
 EXIT_QUOTA = 75  # EX_TEMPFAIL: incomplete, re-run to resume
+EXIT_PLAN_MISMATCH = 2  # the namespace was built for other articles or under another resolution plan
 log = logging.getLogger("tracer.graph.build")
 
 ExtractFn = Callable[[Article], Awaitable[tuple[ExtractRecord, bool]]]
@@ -127,6 +137,28 @@ class Ledger:
             Path(tmp).unlink(missing_ok=True)
             raise
         return len(current) - len(kept)
+
+    @property
+    def plan_path(self) -> Path:
+        return self.path.with_name(self.path.stem + ".plan.json")
+
+    def plan_stamp(self) -> str | None:
+        """Fingerprint of the resolution plan this namespace was built under, if any."""
+        try:
+            return str(json.loads(self.plan_path.read_text())["plan"])
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            return None
+
+    def set_plan_stamp(self, fingerprint: str, articles: int) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".tmp-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump({"plan": fingerprint, "articles": articles}, f)
+            os.replace(tmp, self.plan_path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     def mark(self, article_id: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -262,6 +294,77 @@ def replay(results: dict[str, tuple[ExtractRecord, bool] | BaseException]) -> Ex
     return extract
 
 
+class PlanMismatch(RuntimeError):
+    """The namespace holds articles outside this build, or was built under a different resolution plan."""
+
+
+async def build_resolved(
+    articles: Sequence[Article],
+    graph: Any,
+    *,
+    extract: ExtractFn,
+    ledger: Ledger,
+    existing: set[str],
+    concurrency: int = 4,
+    judge: Any = None,
+    max_judged: int = MAX_JUDGED,
+    done: set[str] | None = None,
+) -> tuple[BuildReport, dict[str, Any] | None]:
+    """Prefetch every extraction, plan resolution over all of them, insert with the plan, apply its merges.
+
+    Inserts nothing when any target article has no extraction (the report carries the quota stop or the
+    failures). Raises PlanMismatch, before any write, when `existing` (the namespace's Sources) holds
+    articles outside the target set, or the ledger's plan stamp differs from this plan.
+    """
+    ids = {a.id for a in articles}
+    fetched = await prefetch(articles, extract, concurrency)
+    missing = {i: r for i, r in fetched.items() if isinstance(r, BaseException)}
+    if missing:
+        report = BuildReport(total=len(articles), skipped_existing=len(ids & (done or set())))
+        for got in fetched.values():
+            if not isinstance(got, BaseException):
+                report.from_cache += got[1]
+                report.extracted += not got[1]
+        quota = next((e for e in missing.values() if isinstance(e, QuotaExhausted)), None)
+        report.quota = str(quota) if quota is not None else None
+        report.failed = sorted(i for i, e in missing.items() if isinstance(e, ExtractionFailed))
+        log.warning("%d article(s) have no extraction yet: nothing inserted (a partial plan is unstable)",
+                    len(missing))  # fmt: skip
+        return report, None
+
+    records = [r[0] for r in fetched.values() if not isinstance(r, BaseException)]
+    plan = await plan_resolution(
+        mentions_from(records),
+        texts={a.id: article_text(a) for a in articles},
+        judge=judge,
+        max_judged=max_judged,
+    )
+    fingerprint = plan.fingerprint()
+    if outside := existing - ids:
+        raise PlanMismatch(
+            f"the namespace holds {len(outside)} article(s) outside this build's {len(ids)}: build into a "
+            "fresh namespace (or drop this one); a resolution plan covers exactly one article set"
+        )
+    if existing and ledger.plan_stamp() != fingerprint:
+        raise PlanMismatch(
+            "the namespace was built under a different resolution plan (or before plans were stamped): "
+            "build into a fresh namespace (or drop this one); renames and merges are never repaired"
+        )
+    ledger.set_plan_stamp(fingerprint, len(ids))
+    report = await build(
+        articles, graph, extract=replay(fetched), resolve=plan, resolver="exact", done=done,
+        on_inserted=ledger.mark,
+    )  # fmt: skip
+    applied = await apply_merges(graph, plan)
+    return report, {
+        **plan_summary(plan, current_run_id()),
+        "plan": fingerprint,
+        "graph_merges": dict(Counter(m.status for m in applied)),
+        "judge_quota": getattr(judge, "quota", None),
+        "judge_verdict_cache_hits": getattr(judge, "cached_pairs", None),
+    }
+
+
 # --- CLI ------------------------------------------------------------------------------------------------
 
 
@@ -315,6 +418,7 @@ async def _run(args: argparse.Namespace) -> int:
     async with SelfGraph(store, namespace=args.namespace, resolver="default") as graph:
         ledger = Ledger.for_namespace(args.namespace)
         done, half_written = await completed_articles(graph, args.namespace, ledger)  # prunes the ledger
+        existing = done | half_written
         if args.reinsert:
             done = set()
         elif half := {a.id for a in articles} & half_written:
@@ -330,25 +434,15 @@ async def _run(args: argparse.Namespace) -> int:
                 on_inserted=ledger.mark,
             )
         else:
-            fetched = await prefetch(articles, extract, args.concurrency)
-            records = [r[0] for r in fetched.values() if not isinstance(r, BaseException)]
             judge = None if args.no_llm_judge else LLMJudge(run_id=run_id)
-            plan = await plan_resolution(
-                mentions_from(records),
-                texts={a.id: article_text(a) for a in articles},
-                judge=judge,
-                max_judged=args.max_judged,
-            )
-            report = await build(
-                articles, graph, extract=replay(fetched), resolve=plan, resolver="exact", done=done,
-                on_inserted=ledger.mark,
-            )  # fmt: skip
-            applied = await apply_merges(graph, plan)
-            resolution = {
-                **plan_summary(plan, run_id),
-                "graph_merges": dict(Counter(m.status for m in applied)),
-                "judge_quota": judge.quota if judge else None,
-            }
+            try:
+                report, resolution = await build_resolved(
+                    articles, graph, extract=extract, ledger=ledger, existing=existing,
+                    concurrency=args.concurrency, judge=judge, max_judged=args.max_judged, done=done,
+                )  # fmt: skip
+            except PlanMismatch as exc:
+                print(f"REFUSED: {exc}", file=sys.stderr)
+                return EXIT_PLAN_MISMATCH
 
     stats = call_stats(run_id)
     out = {
@@ -374,7 +468,7 @@ async def _run(args: argparse.Namespace) -> int:
     if report.quota:
         print(
             f"QUOTA EXHAUSTED ({report.quota}): {report.remaining} of {report.total} articles remain. "
-            "Everything extracted so far is cached and inserted; re-run the same command to resume.",
+            "Everything extracted so far is cached; re-run the same command to resume.",
             file=sys.stderr,
         )
     return exit_code(report)

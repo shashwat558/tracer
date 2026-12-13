@@ -48,7 +48,9 @@ DIFFERENT = [
     ("Org", "Baltimore Ravens", "Baltimore Orioles"),
     ("Event", "2017 World Series", "World Series"),
     ("Product", "Pixel 8", "Pixel 8 Pro"),
-    ("Person", "US", "United States"),  # the variant table is not for people
+    ("Person", "US", "United States"),  # the variant table is only for places and organisations
+    ("Product", "US", "United States"),
+    ("Other", "UN", "United Nations"),
     ("Product", "Apple Inc", "Apple"),  # company suffixes are folded for Org only
 ]
 
@@ -312,10 +314,14 @@ async def test_llm_judge_batches_logs_and_caches(fake_llm: list[dict[str, Any]],
     log = [json.loads(x) for x in (tmp_path / "runs" / "r1" / "calls.jsonl").read_text().splitlines()]
     assert {x["purpose"] for x in log} == {"resolve"}
 
-    again = await rs.LLMJudge(run_id="r2", batch_size=3)(pairs, names, {})
-    assert again == verdicts and len(fake_llm) == 3  # every batch was a cache hit
-    stats = rs.judge_call_stats("r2")
-    assert stats == {"calls": 0, "cache_hits": 3, "cost_usd": 0.0}
+    second = rs.LLMJudge(run_id="r2", batch_size=3)
+    assert await second(pairs, names, {}) == verdicts and len(fake_llm) == 3
+    assert second.cached_pairs == 7  # per-pair verdict cache: nothing sent at all
+
+    rs.verdict_cache_path().unlink()  # without it, tracer/llm.py's response cache still answers every batch
+    assert await rs.LLMJudge(run_id="r3", batch_size=3)(pairs, names, {}) == verdicts
+    assert len(fake_llm) == 3
+    assert rs.judge_call_stats("r3") == {"calls": 0, "cache_hits": 3, "cost_usd": 0.0}
 
 
 @pytest.mark.asyncio
@@ -400,8 +406,8 @@ async def test_apply_merges_skips_missing_survivor_and_survives_errors() -> None
 
 
 def test_audit_is_seeded_and_lists_merged_entities_only() -> None:
-    mentions = [m("Org", f"Team {c}", f"T{c}", art=f"a{c}") for c in "abcdef"]
-    mentions += [m("Org", f"T{c}", art=f"b{c}") for c in "abcdef"] + [m("Org", "Lonely")]
+    mentions = [m("Org", f"Team {c}", f"Squad{c}", art=f"a{c}") for c in "abcdef"]
+    mentions += [m("Org", f"Squad{c}", art=f"b{c}") for c in "abcdef"] + [m("Org", "Lonely")]
     plan = run(mentions)
     texts = {f"a{c}": f"Yesterday Team {c} won. More text." for c in "abcdef"}
     one = rs.audit_markdown(plan, texts, n=3, seed=1, header="HEADER")
@@ -414,42 +420,86 @@ def test_audit_is_seeded_and_lists_merged_entities_only() -> None:
 # --- build integration --------------------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_build_with_plan_inserts_exact(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from tests.test_graph_extract import FakeLLM, _article
-    from tracer.graph import extract as ex
-    from tracer.graph.build import build, prefetch, replay
+class _Graph:
+    """insert.text and entities.get/merge recorders, enough for build_resolved."""
 
-    monkeypatch.setenv("TRACER_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("EXTRACT_MODEL", MODEL)
-    arts = [_article(i) for i in range(3)]
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.insert = SimpleNamespace(text=self._text)
+        self.entities = FakeEntities(set())
 
-    async def extract(a: Any) -> tuple[ex.ExtractRecord, bool]:
-        if a.id == arts[2].id:
-            raise llm.QuotaExhausted("429 on a per-day quota")
-        return await ex.extract_article(a, llm=FakeLLM())
-
-    fetched = await prefetch(arts, extract, concurrency=1)
-    records = [r[0] for r in fetched.values() if not isinstance(r, BaseException)]
-    assert len(records) == 2 and isinstance(fetched[arts[2].id], llm.QuotaExhausted)
-    plan = await plan_resolution(rs.mentions_from(records))
-
-    calls: list[dict[str, Any]] = []
-
-    class Graph:
-        insert = SimpleNamespace()
-
-    async def text(**kwargs: Any) -> Any:
-        calls.append(kwargs)
+    async def _text(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        for e in kwargs["facts"]["entities"]:
+            self.entities.ids.add(e.get("id") or sg_ids.entity_id(e["type"], e["name"]))
         return SimpleNamespace(warnings=[])
 
-    graph = Graph()
-    graph.insert.text = text  # type: ignore[attr-defined]
-    report = await build(arts, graph, extract=replay(fetched), resolve=plan, resolver="exact")
-    assert report.inserted == 2 and report.quota
-    assert {c["resolver"] for c in calls} == {"exact"}
-    names = {e["name"] for e in calls[0]["facts"]["entities"]}
-    assert "Acme Corp" in names  # "Acme Corp" (alias "Acme"): its key's canonical surface
+
+def _build_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Any]:
+    from tests.test_graph_extract import _article
+
+    monkeypatch.setenv("TRACER_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("TRACER_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("EXTRACT_MODEL", MODEL)
+    return [_article(i) for i in range(3)]
+
+
+async def _extract(a: Any) -> Any:
+    from tests.test_graph_extract import FakeLLM
+    from tracer.graph import extract as ex
+
+    return await ex.extract_article(a, llm=FakeLLM())
+
+
+@pytest.mark.asyncio
+async def test_build_inserts_nothing_under_a_partial_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tracer.graph.build import EXIT_QUOTA, Ledger, build_resolved, exit_code
+
+    arts = _build_env(monkeypatch, tmp_path)
+
+    async def extract(a: Any) -> Any:
+        if a.id == arts[1].id:
+            raise llm.QuotaExhausted("429 on a per-day quota")
+        return await _extract(a)
+
+    graph, ledger = _Graph(), Ledger(tmp_path / "ledger" / "ns.jsonl")
+    report, resolution = await build_resolved(arts, graph, extract=extract, ledger=ledger, existing=set())
+    assert report.inserted == 0 and report.quota and resolution is None
+    assert report.remaining == 3 and exit_code(report) == EXIT_QUOTA
+    assert graph.calls == [] and graph.entities.merged == [] and ledger.plan_stamp() is None
+
+
+@pytest.mark.asyncio
+async def test_build_resolved_inserts_exact_and_stamps_the_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tracer.graph.build import Ledger, PlanMismatch, build_resolved
+
+    arts = _build_env(monkeypatch, tmp_path)
+    graph, ledger = _Graph(), Ledger(tmp_path / "ledger" / "ns.jsonl")
+    report, resolution = await build_resolved(
+        arts, graph, extract=_extract, ledger=ledger, existing=set(), done=set()
+    )
+    assert report.inserted == 3 and resolution is not None
+    assert {c["resolver"] for c in graph.calls} == {"exact"}
+    assert "Acme Corp" in {e["name"] for e in graph.calls[0]["facts"]["entities"]}
+    assert ledger.plan_stamp() == resolution["plan"]
+
+    # the same target set and plan: allowed (nothing new to insert)
+    ids = {a.id for a in arts}
+    report2, _ = await build_resolved(arts, graph, extract=_extract, ledger=ledger, existing=ids, done=ids)
+    assert report2.inserted == 0 and report2.skipped_existing == 3
+
+    # growing or shrinking the target set into this namespace is refused before any write
+    n_calls = len(graph.calls)
+    with pytest.raises(PlanMismatch, match="outside"):
+        await build_resolved(arts[:2], graph, extract=_extract, ledger=ledger, existing=ids, done=ids)
+    with pytest.raises(PlanMismatch, match="different resolution plan"):
+        ledger.set_plan_stamp("something-else", 3)
+        await build_resolved(arts, graph, extract=_extract, ledger=ledger, existing=ids, done=ids)
+    assert len(graph.calls) == n_calls
 
 
 def test_merges_never_chain_two_distinct_people() -> None:
@@ -462,3 +512,48 @@ def test_merges_never_chain_two_distinct_people() -> None:
     )
     assert not same(plan, "Person", "Chad Pennington", "Cole Pennington")
     assert plan.judge.refused == 1 and len(plan.merges) == 1
+
+
+def test_usable_alias() -> None:
+    assert rs.usable_alias("braves", "atlanta braves")  # one-word nickname
+    assert rs.usable_alias("goff", "jared goff")
+    assert rs.usable_alias("sbf", "sam bankman fried")
+    assert not rs.usable_alias("go 3", "surface go 3")  # number fragment
+    assert not rs.usable_alias("la", "los angeles dodgers")  # two-letter fragment
+    assert not rs.usable_alias("laptop go 3 pro", "surface laptop go 3 pro")  # tail that drops the head word
+    assert rs.usable_alias("surface laptop", "surface laptop go 3 pro")  # keeps the head word
+
+
+def test_short_alias_fragment_does_not_merge_products() -> None:
+    plan = run([
+        m("Product", "Microsoft Surface Laptop Go 3", "Go 3", art="a1"),
+        m("Product", "Surface Go 3", "Go 3", art="a2"),
+    ])  # fmt: skip
+    assert not same(plan, "Product", "Surface Go 3", "Microsoft Surface Laptop Go 3")
+
+
+def test_two_incompatible_one_word_names_never_join() -> None:
+    async def says_yes(pairs: Sequence[Pair], names: Any, context: Any) -> dict[Pair, bool]:
+        return dict.fromkeys(pairs, True)
+
+    plan = run([m("Org", "Mustangs", "SMU"), m("Org", "SMU", art="a2")], judge=says_yes)
+    assert not same(plan, "Org", "Mustangs", "SMU") and plan.judge.refused >= 1
+
+
+def test_plan_fingerprint_tracks_the_article_set() -> None:
+    base = [m("Location", "U.S.", art="a1"), m("Location", "United States", art="a2")]
+    assert run(base).fingerprint() == run(list(reversed(base))).fingerprint()
+    assert run(base[:1]).fingerprint() != run(base).fingerprint()  # surface changes as articles are added
+
+
+@pytest.mark.asyncio
+async def test_llm_judge_caches_verdicts_per_pair(fake_llm: list[dict[str, Any]]) -> None:
+    pairs, names = _pairs(4)
+    await rs.LLMJudge(run_id="r1", batch_size=10)(pairs, names, {})
+    assert len(fake_llm) == 1
+    more, more_names = _pairs(6)  # two new pairs; the batch changes, the old four are cached per pair
+    judge = rs.LLMJudge(run_id="r2", batch_size=10)
+    out = await judge(more, more_names, {})
+    assert len(fake_llm) == 2 and judge.cached_pairs == 4
+    assert fake_llm[1]["messages"][-1]["content"].count("type=") == 2
+    assert set(out) == set(more)
