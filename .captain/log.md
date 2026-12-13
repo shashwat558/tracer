@@ -14,3 +14,8 @@ Merged: TRA-2, TRA-3, TRA-4, TRA-5
 Needs human: none
 Blocked / skipped: none
 Next action for you: review and merge PR #5 into main, then run /captain M2
+
+# Captain log: M2 Engine
+
+- 2026-12-13: M1 staging PR #5 merged by human (main fdc222c); TRA-2..5 moved to Done.
+- 2026-12-13: staging/m2-engine created (4e9fdee, plan). Slice 1 dispatched: TRA-6 (E1), TRA-7 (E4), TRA-8 (E5).
