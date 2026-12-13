@@ -3,8 +3,9 @@
     uv run python -m tracer.graph.build --limit 20 --namespace tracer-dev-e1
 
 HydraDB holds one SelfGraph write lease per database, so all writes happen in this one process, from one
-writer task, one article (one ``insert.text`` call, written by SelfGraph as batched ``UNWIND`` upserts) at
-a time. Extraction calls run concurrently (``--concurrency`` articles at once, each with SelfGraph's own
+writer loop, one article (one ``insert.text`` call, written by SelfGraph as batched ``UNWIND`` upserts) at
+a time, in corpus order (so the same articles always give the same graph). Extraction calls run
+concurrently (``--concurrency`` articles at once, each with SelfGraph's own
 per-chunk concurrency) and are cached per article, so a rebuild never pays for extraction twice.
 
 When the LLM quota runs out (``tracer.llm.QuotaExhausted``), the build stops starting new extractions,
@@ -75,48 +76,46 @@ async def build(
     report = BuildReport(total=len(articles))
     todo = [a for a in articles if a.id not in (skip or set())]
     report.skipped_existing = len(articles) - len(todo)
-    queue: asyncio.Queue[tuple[Article, ExtractRecord] | None] = asyncio.Queue()
     gate = asyncio.Semaphore(max(1, concurrency))
     stop = asyncio.Event()
     start = time.perf_counter()
 
-    async def produce(article: Article) -> None:
+    async def produce(article: Article) -> ExtractRecord | None:
         async with gate:
             if stop.is_set():
-                return
+                return None
             try:
                 record, cached = await extract(article)
             except QuotaExhausted as exc:
                 if not stop.is_set():
                     report.quota = str(exc)
                 stop.set()
-                return
+                return None
             except ExtractionFailed as exc:
                 log.warning("%s", exc)
                 report.failed.append(article.id)
-                return
+                return None
+            report.extract_s = max(report.extract_s, time.perf_counter() - start)
         if cached:
             report.from_cache += 1
         else:
             report.extracted += 1
-        await queue.put((article, record))
+        return record
 
-    async def write() -> None:
-        while (item := await queue.get()) is not None:
-            article, record = item
+    # Writes go in input order, whatever order extractions finish in, so the same articles always give
+    # the same graph (entity resolution merges depend on what is already stored).
+    pending = [asyncio.create_task(produce(a)) for a in todo]
+    try:
+        for article, task in zip(todo, pending, strict=True):
+            if (record := await task) is None:
+                continue
             result = await graph.insert.text(**insert_args(article, record, resolve))
             report.warnings += len(getattr(result, "warnings", []) or [])
             report.inserted += 1
             log.info("inserted %s (%d/%d)", article.id, report.inserted, len(todo))
-
-    writer = asyncio.create_task(write())
-    try:
-        await asyncio.gather(*(produce(a) for a in todo))
-        report.extract_s = time.perf_counter() - start
-        await queue.put(None)
-        await writer
     finally:
-        writer.cancel()
+        for task in pending:
+            task.cancel()
     report.wall_s = time.perf_counter() - start
     return report
 

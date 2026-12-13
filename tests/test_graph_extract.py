@@ -318,3 +318,18 @@ async def test_existing_sources_strips_selfgraph_prefix() -> None:
             return Rows()
 
     assert await existing_sources(G(), "ns1") == {"a_1", "a_2"}
+
+
+@pytest.mark.asyncio
+async def test_build_writes_in_input_order_whatever_finishes_first() -> None:
+    arts = [_article(i) for i in range(4)]
+    fake = FakeLLM()
+    delays = {arts[0].id: 0.03, arts[1].id: 0.0, arts[2].id: 0.02, arts[3].id: 0.0}
+
+    async def extract(a: Article) -> tuple[ex.ExtractRecord, bool]:
+        await asyncio.sleep(delays[a.id])
+        return await ex.extract_article(a, llm=fake)
+
+    graph = FakeGraph()
+    await build(arts, graph, extract=extract, concurrency=4)
+    assert graph.inserted == [a.id for a in arts]
