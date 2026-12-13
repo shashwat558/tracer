@@ -1,8 +1,15 @@
-# USD per 1M tokens. Source: https://openrouter.ai/api/v1/models (fetched 2026-12-13).
-# tracer/llm.py computes cost from this file; a model missing here is an error, not $0.
+# USD per 1M tokens. tracer/llm.py computes cost from this file; a model missing here is an
+# error, not a silent $0.
+#
+# Default: Gemini API free tier ($0, rate-limited per project). We still log tokens for every call
+# and report "list price" cost too, so $/question is comparable to paid setups.
+# list_price = Gemini paid-tier price per 1M tokens (fill from https://ai.google.dev/pricing
+# before reporting; null means "not looked up yet").
 models:
+  gemini/gemini-3.5-flash-lite:  {input: 0.0, output: 0.0, list_price: null}
+  gemini/gemini-3.1-flash-lite:  {input: 0.0, output: 0.0, list_price: null}
+  gemini/gemini-3.8-flash:       {input: 0.0, output: 0.0, list_price: null}
+  gemini/gemini-embedding-2:     {input: 0.0, output: 0.0, list_price: null}
+  # Paid options (OpenRouter list prices fetched 2026-12-13 from https://openrouter.ai/api/v1/models)
   openrouter/anthropic/claude-haiku-5.5:   {input: 0.10, output: 0.50}
   openrouter/anthropic/claude-sonnet-5.5:  {input: 2.00, output: 10.00}
-  openrouter/openai/gpt-6-luna:            {input: 0.10, output: 0.50}
-  openrouter/deepseek/deepseek-v4.1-flash: {input: 0.05, output: 0.199}
-  openrouter/qwen/qwen4-35b-a3b:           {input: 0.024, output: 0.144}
