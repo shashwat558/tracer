@@ -27,7 +27,17 @@
 | Gemini free-tier probe: `gemini-3.8-flash` (and the `3.7-flash` / `flash-latest` aliases, which resolve to 3.8) | OK but slow, 7–49 s for a 1-word reply (~80 thinking tokens) | 2026-12-13 |
 | Gemini free-tier probe: others | `3.1-flash-lite` OK 1.8 s; `3.5-flash` and `gemma-4-31b-it` returned 503 (high demand); `2.5-*` returned 404 (not offered to new users); `gemini-embedding-2` OK, 3072-dim | 2026-12-13 |
 
+## Linear plan (created 2026-12-13, awaiting approval)
+Project **Tracer** (team Tracenews, TRA): https://linear.app/tracenews/project/tracer-0dd28e9d9d1a
+- M1: F1 TRA-2, F2 TRA-3, F3 TRA-4 (←F2), F4 TRA-5 (←F2)
+- M2: E1 TRA-6 (←F1,F4), E2 TRA-9 (←E1), E3 TRA-10 (←E2), E4 TRA-7 (←F1,F4), E5 TRA-8 (←F1), E6 TRA-11 (←E2,E5), E7 TRA-12 (←E4,E6)
+- M3: V1 TRA-13 (←F3), V2 TRA-14 (←V1,E7), V3 TRA-15 (←V2), V4 TRA-16 (←V3, human gate)
+- M4: L1 TRA-17 (←E2), L2 TRA-19 (←L1), P1 TRA-18 (←E7), P2 TRA-20 (←P1), P3 TRA-22 (←E7,L2), D1 TRA-21 (←P1)
+- M5: S1 TRA-23 (←V4,D1), S2 TRA-24 (←S1), S3 TRA-25 (←S1)
+
+`.captain/config.md` and `AGENTS.md` (worker rules §6.4 + review checks §6.5) are written.
+
 ## Next
-1. Create the Linear project "Tracer" (M1–M5 tickets with blocked-by), show it (human gate).
-2. Write `.captain/config.md`, then `/captain M1`.
+1. Human gate: approve the Linear plan.
+2. Private GitHub repo + push (captain needs a remote for PRs), then `/captain M1`.
 3. Read your free-tier limits at https://aistudio.google.com/rate-limit (they are not in Google's public docs) so F1's throttle and the extraction-time estimate use real numbers.
