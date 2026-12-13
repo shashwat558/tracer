@@ -20,3 +20,4 @@ Next action for you: review and merge PR #5 into main, then run /captain M2
 - 2026-12-13: M1 staging PR #5 merged by human (main fdc222c); TRA-2..5 moved to Done.
 - 2026-12-13: staging/m2-engine created (4e9fdee, plan). Slice 1 dispatched: TRA-6 (E1), TRA-7 (E4), TRA-8 (E5).
 - 2026-12-13: TRA-8 (E5) PR #6 review PASS (4-gram overlap with benchmark queries: 0), merged as 8ba40e1; staging green (70 tests). Merged before the rest of slice 1 since nothing else depends on it in this slice.
+- 2026-12-13: TRA-6 PR #7 review round 1 FAIL (half-insert resume, ExtractionError aborts build); worker fixed in 1d5fd72. Round-2 review and the TRA-7 worker were STOPPED (usage limit). Resume: start a fresh round-2 reviewer on PR #7; check TRA-7 worktree .claude/worktrees/agent-a84c81ab1cdd0f29e (branch captain/tra-7-vector-baseline) for pushed work, then re-dispatch.
