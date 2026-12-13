@@ -1,0 +1,102 @@
+# Tracer stack. Phase 0 runs only the data tier: an S3-compatible object store
+# (RustFS) and one HydraDB graph-node on top of it. API, web, scheduler and Caddy
+# are added in D1.
+#
+# Dev:   make db-up        (ports bound to 127.0.0.1 only)
+# Vars come from ../.env (see .env.example), passed with --env-file.
+
+name: tracer
+
+services:
+  objectstore:
+    image: rustfs/rustfs:latest
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${OBJECT_STORE_ACCESS_KEY:?set OBJECT_STORE_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${OBJECT_STORE_SECRET_KEY:?set OBJECT_STORE_SECRET_KEY}
+      RUSTFS_VOLUMES: /data
+    volumes:
+      - objectstore-data:/data
+    ports:
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: create the bucket HydraDB stores the graph in (idempotent).
+  objectstore-init:
+    image: amazon/aws-cli:latest
+    depends_on:
+      objectstore:
+        condition: service_started
+    environment:
+      AWS_ACCESS_KEY_ID: ${OBJECT_STORE_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${OBJECT_STORE_SECRET_KEY}
+      AWS_DEFAULT_REGION: us-east-1
+      BUCKET: ${OBJECT_STORE_BUCKET:-hydradb}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for i in $$(seq 1 60); do
+          aws --endpoint-url http://objectstore:9000 s3api head-bucket --bucket "$$BUCKET" 2>/dev/null && echo "bucket exists" && exit 0
+          aws --endpoint-url http://objectstore:9000 s3api create-bucket --bucket "$$BUCKET" 2>/dev/null && echo "bucket created" && exit 0
+          sleep 1
+        done
+        echo "could not create bucket" >&2; exit 1
+    restart: "no"
+
+  # One-shot: write the HydraDB token file into a volume owned by the
+  # container's uid (10001) with mode 0600. Avoids a sudo chown on Linux hosts.
+  hydradb-token:
+    image: busybox:latest
+    environment:
+      HYDRADB_TOKEN: ${HYDRADB_TOKEN:?set HYDRADB_TOKEN}
+    volumes:
+      - hydradb-secrets:/secrets
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - printf '%s\n' "$$HYDRADB_TOKEN" > /secrets/auth-token && chown 10001:10001 /secrets/auth-token && chmod 600 /secrets/auth-token && echo token-ok
+    restart: "no"
+
+  hydradb:
+    image: ghcr.io/hydra-db/hydradb:0.5.0
+    restart: unless-stopped
+    depends_on:
+      objectstore-init:
+        condition: service_completed_successfully
+      hydradb-token:
+        condition: service_completed_successfully
+    environment:
+      CLOUD_PROVIDER: aws
+      AWS_ACCESS_KEY_ID: ${OBJECT_STORE_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${OBJECT_STORE_SECRET_KEY}
+      AWS_BUCKET_NAME: ${OBJECT_STORE_BUCKET:-hydradb}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT: http://objectstore:9000
+      AWS_ALLOW_HTTP: "true"
+      GRAPH_NAMESPACE: default
+      GRAPH_ID: ${HYDRADB_GRAPH:-default}
+      GRAPH_CELL_ID: ${HYDRADB_CELL:-cell-0}
+      GRAPH_CELLS: ${HYDRADB_CELL:-cell-0}
+      GRAPH_NODE_ID: node-0
+      GRAPH_ADVERTISED_BOLT_ADDR: ${HYDRADB_ADVERTISED_BOLT_ADDR:-127.0.0.1:7687}
+      GRAPH_BOLT_NODE_ADDRESSES: node-0=${HYDRADB_ADVERTISED_BOLT_ADDR:-127.0.0.1:7687}
+      GRAPH_AUTH_TOKEN_FILE: /run/secrets/auth-token
+      # Plaintext is for the private docker network / loopback only. HydraDB is
+      # never exposed publicly; only Caddy is (see deploy/README.md).
+      GRAPH_ALLOW_PLAINTEXT: "true"
+      GRAPH_WAL_FLUSH_INTERVAL_MS: "1"
+      RUST_MIN_STACK: "33554432"
+      GRAPH_USAGE_REPORT_ENABLED: "false"
+    volumes:
+      - hydradb-secrets:/run/secrets:ro
+    ports:
+      - "127.0.0.1:7687:7687"
+      - "127.0.0.1:8443:8443"
+      - "127.0.0.1:9090:9090"
+
+volumes:
+  objectstore-data:
+  hydradb-secrets:

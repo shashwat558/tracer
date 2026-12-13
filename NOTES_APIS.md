@@ -1,0 +1,111 @@
+# NOTES_APIS: what we use from HydraDB and SelfGraph
+
+Verified against code and docs in `vendor/` and a running node (see `scripts/roundtrip.py`).
+Versions: **HydraDB 0.5.0** (`ghcr.io/hydra-db/hydradb:0.5.0`, commit `58390740`) and
+**SelfGraph `0.3.1.dev0` pinned to git `ab2c77bb`** (`main`, 2026-12-11). PyPI's 0.3.0
+lacks `export_snapshot`/`import_snapshot`, which deploy needs, so we pin the commit whose docs we read.
+
+Workers: if you need a feature that is not listed here, read `vendor/`, then add it here with a file reference in your PR.
+
+---
+
+## 1. HydraDB (graph database)
+
+### Running it
+| Fact | Ref |
+|---|---|
+| Published image; entrypoint `graph-node`; runs as uid 10001; use version 0.5.0 or later (0.4.x stack overflow) | `vendor/hydradb/README.md` "Run with Docker" |
+| Ports: Bolt 7687, HTTP query 8443 (`/healthz` is here), admin 9090 (`/readyz`, `/metrics`) | `USING-HYDRADB.md` "Connecting" |
+| Auth: bearer token **from a file only** (`GRAPH_AUTH_TOKEN_FILE`). Over Bolt: any user, token as password | `USING-HYDRADB.md`; grep `GRAPH_AUTH_TOKEN_FILE` in `src/` |
+| TLS is on by default; `GRAPH_ALLOW_PLAINTEXT=true` turns it off (we do this only on the private network/loopback) | README "Run a local node" |
+| S3 store: `CLOUD_PROVIDER=aws`, `AWS_BUCKET_NAME`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP`, `AWS_DEFAULT_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`. `CLOUD_PROVIDER=local` + `LOCAL_PATH` for a directory | `charts/hydradb/templates/configmap.yaml`; `src/engine.rs` `object_store_from_env` |
+| `GRAPH_WAL_FLUSH_INTERVAL_MS=1` cuts write latency; `GRAPH_USAGE_REPORT_ENABLED=false` turns off the anonymous telemetry that is on by default | SelfGraph `docs/backends.md` "Store options"; node startup log |
+| Auto-commit only: `BEGIN`/`COMMIT` are rejected | `USING-HYDRADB.md` "Transactions" |
+
+Our setup is `deploy/docker-compose.yml`: RustFS (S3-compatible; MinIO's image is no longer on Docker Hub) + a bucket-init job + a token-init job + `graph-node`.
+
+### Cypher subset we rely on (`cypher-compat.md`, `USING-HYDRADB.md` "The dialect")
+- Every `MATCH` needs an anchor (label, id or property). Every relationship pattern is **directed and has exactly one type**.
+- `RETURN` takes only `alias.prop`, aliases and aggregates (`count`, `sum`, `avg`, `collect`). No arithmetic, no `RETURN n`, no `RETURN *`, no `count(DISTINCT …)`.
+- Supported: `WHERE` (comparisons, boolean logic), `ORDER BY` (several keys), `SKIP`/`LIMIT`, `DISTINCT` rows, `OPTIONAL MATCH`, `UNION [ALL]`, bounded variable-length paths `*1..3` (these revisit nodes), comma-joined patterns, grouped aggregation.
+- `WITH` only passes bindings through. No reshaping.
+- Writes: `MERGE` is idempotent. A plain single-statement `CREATE` **duplicates edges**. `UNWIND $rows … CREATE (a {id: row.src})-[:R]->(b {id: row.dst})` is an idempotent batch upsert. The node batch is `UNWIND $rows AS row MERGE (n {id: row.id}) SET n:Label, n.p = row.p` (exactly one label). Batches are capped at **1024 items**.
+- `id` is an integer upsert key. List **parameters are rejected** except as `UNWIND` input, so a list for a procedure must be an inlined, escaped literal.
+- Typed cells come back as `{"type", "value"}`. A null has **no `value` key**; read with `.get("value")`.
+
+### Path procedures (`USING-HYDRADB.md` "Path queries")
+- `algo.SPpaths({sourceNode, targetNode, relTypes, relDirection, maxLen, pathCount})`: by numeric vertex id.
+- `algo.SSpaths`: from one source.
+- `algo.MSpaths({sourceLabel, sourceProperty, sourceValues:[…], targetValues:[…], relTypes, relDirection, maxLen, pathCount, pairwise, resultLimit})`: many sources and targets in one request. Values must be **string lists**. `relTypes` can hold several types (`MATCH` cannot).
+- `algo.degree({label, relTypes, relDirection, minDegree, limit})`.
+- **Verified on SelfGraph's layout:** `sourceLabel: 'Entity', sourceProperty: 'sid', relTypes: ['RELATES'], relDirection: 'both'` returns `jane-doe -> acme -> john-roe`.
+- **Caveat (verified):** the procedures walk the raw topology, so they **include retired relation versions** and can return duplicate paths (one per edge version). Our traversal must re-check each hop's `is_current` / `invalidated_at` (or `as_of` validity), and dedupe paths, before using them.
+- `maxLen` counts edges. A pair with no path is simply absent from the results. A value matching no node fails silently.
+
+---
+
+## 2. SelfGraph (text to graph SDK)
+
+### Store
+```python
+from selfgraph import HydraDBStore, SelfGraph
+store = HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", TOKEN))   # docs/backends.md
+async with SelfGraph(store, namespace="tracer", schema=..., llm=..., contradiction=..., resolver=...) as g: ...
+```
+- One write at a time **per database**: a lease on a `_SgWriteLock` node, shared across namespaces (`docs/backends.md` "Concurrency"). Ingest must batch its writes, not fan them out.
+- A failed batch can leave partial writes (auto-commit). Inserts are idempotent upserts, so re-run them.
+- Each row in one Bolt message must be under 2 MiB.
+
+### Physical layout on HydraDB (`docs/backends.md` "Raw Cypher", table)
+| Thing | How to match it |
+|---|---|
+| Entity | `(n:Entity)`, with the type as a second label when it is a valid label; **SelfGraph id is `n.sid`** (`n.id` is an internal integer); also `n.ns`, `n.type`, `n.name`, full record JSON in `n.doc` |
+| Relation | `[r:RELATES]`, type in `r.etype`, `r.ns`, `r.is_current`, `r.event_time`, `r.invalidated_at` (verified in the round trip) |
+| Other node kinds | `Source`, `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`, `Tombstone`, `_SgEntityKey` (name/alias index) |
+| Raw Cypher from SelfGraph | `await g.run_cypher(q, params)`: **not namespace-scoped** (filter `ns` yourself), 30 s / 10k-row cap |
+
+### Writing (`docs/inserting.md`)
+- `await g.insert.text(text, source_id=, event_time=, metadata=, facts=None, replace_source=False, chunking="tokens")`
+  - With `source_id`, the text is stored as `Source` → `SourceVersion` → `Chunk`s, and each relation gets `Evidence` naming its `chunk_id`. **This is our Article node.** `source_id` = article id, `event_time` = `published_at` (the default valid time for its facts), `metadata` = title, publisher, url, category.
+  - `facts=` passes facts we extracted ourselves, with the text (no SelfGraph extraction call). Evidence `{"quote": …}` cites the call's source.
+  - Chunking: 512 tokens with 64 overlap by default. `chunk_text(text, max_tokens=, overlap_tokens=)` lives in `selfgraph.extraction`.
+- `await g.insert.facts({"entities": [...], "relations": [...]}, placeholders=False)`.
+  - Entity ids derive from `type` + `name` (`person:jane-doe`). Two names that normalise the same collapse into one id (e.g. "Acme Inc"/"Acme Corp" → `company:acme`).
+  - Relation item: `from_entity`, `type`, `to_entity`, `properties`, `event_time`, `evidence`.
+- **LLM client injection (key for cost logging):** `llm=` accepts any object with `async generate(*, system, user, output) -> output-model`. SelfGraph calls it once per pass (entities, relations, preferences, decisions) per chunk. **Plan:** pass a thin adapter over `tracer/llm.py`, so every extraction call is cached and logged. `prompts=` and `instructions=` override the per-pass prompts. Output models: `EntitiesOut`, `RelationsOut`, `PreferencesOut`, `DecisionsOut`, all importable from `selfgraph`.
+- `insert.sync({source_id: text})` re-extracts only changed sources. Useful for live mode.
+
+### Entity resolution (`docs/resolution.md`)
+- Modes: `exact` | `default` (id, external id, name or alias match) | `fuzzy` (adds lexical similarity ≥ 0.92, same type) | `llm` (adds LLM confirmation of pairs in a similarity band).
+- Merges are recorded and reversible (`EntityMerge`). A `Thing`-typed candidate can fold into a typed entity.
+- Phase 2 plan: our own normaliser (case, punctuation, company suffixes, aliases) runs **before** facts reach SelfGraph, then `resolver="llm"` judges only the high-similarity band. The audit samples `EntityMerge` records plus our alias merges.
+
+### Time, versions, contradictions (`docs/schema.md` "Contradictions", `docs/retrieval.md` "As of")
+- Bitemporal: each relation version has `event_time` (valid time) and `created_at` (known time); retirement sets `invalidated_at` / `invalidated_by`.
+- `retrieve(..., as_of=T)` gives valid time; `known_at=T` gives what the graph knew then.
+- Schema `max_count` on `from`/`to`, plus `contradiction="supersede"`, makes the newest fact retire older ones (verified: Jane → John CEO).
+- `contradiction="llm"` needs no schema: for each new relation, an LLM judges whether rivals (same source entity, same type with another target, or same target with another type) can still hold, and retires them. **This is the engine for Phase 6 change detection.** The superseded flag is `invalidated_at IS NOT NULL`.
+- `await g.diff(since, until=None, entity=None)` lists relations added, revised and retired between known times, and `.timeline()` gives them in time order. **Backs `what_changed(entity, since)` and the alerts.**
+
+### Reading (`docs/retrieval.md`)
+- `retrieve(query | entity_ids=[...], strategy="bfs"|"dfs"|"ppr", depth=3, k=20, max_nodes=200, budget_tokens=3000, as_of=, known_at=, seeds="bm25"|"synonyms"|"embeddings", numbered=True)`
+  - Returns `seeds`, `subgraph.entities/relations`, `context`, `context_records`, `evidence` (with `numbered`), `conflicts`, `reason` (`no_seeds_matched` → our fallback trigger).
+- `neighbors(entity_id, depth=1..4, direction=, types=, limit=, as_of=)`; `find_path(a, b, max_depth=1..4, direction="both", as_of=)`. Both walk **current relations only**, as of now or `as_of`.
+- `search(...)` ranks entities and passages.
+- `entities.find(...)`, `entities.get(id)`.
+- `export_snapshot()` / `import_snapshot(rows)`: full-fidelity backup and restore of a namespace (every version and passage). CLI: `selfgraph export snapshot FILE`. **Deploy restores the graph from this, so extraction is never paid twice.**
+- `drop_namespace()` → `{"nodes": N}`.
+
+### MCP (`docs/mcp.md`)
+- `selfgraph mcp` serves the SDK as MCP tools (`retrieve`, `neighbors`, `find_path`, `insert_text`, `run_cypher` (read-only), and more), with tool profiles and a read-only mode.
+- Our five product tools (`ask`, `what_changed`, `timeline`, `connections`, `add_to_watchlist`) need our planner and answerer. P3 builds a thin MCP server on `tracer/`; SelfGraph's own server can sit beside it for raw graph access.
+
+---
+
+## 3. Things we design around
+
+1. **Article → publisher edge.** `PUBLISHED_BY` is not a SelfGraph concept. Plan: keep publisher, date and url in `Source` metadata, plus a `Publisher` entity with a `PUBLISHED` relation per article entity mention. Settled in E1.
+2. **`Article -[:MENTIONS]-> Entity`.** SelfGraph links facts to chunks through `Evidence`; it has no plain "mentions" edge for entities without relations. Plan: E1 checks whether every extracted entity gets evidence, and if not, adds a `MENTIONED_IN` relation from the entity to an `Article` entity.
+3. **MSpaths sees retired versions.** Filter on the client (see above).
+4. **One writer per database.** Graph build runs extraction concurrently, with writes in one SelfGraph process.
+5. **No list parameters in procedures.** Inline escaped string literals using the escaping recipe in `USING-HYDRADB.md` (escape backslashes first), applied only to graph-derived ids, never to raw user text.

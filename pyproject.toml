@@ -1,0 +1,48 @@
+[project]
+name = "tracer"
+version = "0.1.0"
+description = "News copilot on a temporal knowledge graph (HydraDB + SelfGraph)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.29.0",
+    "litellm>=1.113.4",
+    "neo4j>=6.4.1",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "pyyaml>=6.0.4",
+    "selfgraph[llm]",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+selfgraph = { git = "https://github.com/hydra-db/selfgraph", rev = "ab2c77bb3744c2db81813c357bb742f8fa9738db" }
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["vendor"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+exclude = ["vendor/"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: needs a running HydraDB (make db-up)"]
+asyncio_default_fixture_loop_scope = "function"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.7",
+]

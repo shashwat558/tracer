@@ -1,0 +1,8 @@
+# USD per 1M tokens. Source: https://openrouter.ai/api/v1/models (fetched 2026-12-13).
+# tracer/llm.py computes cost from this file; a model missing here is an error, not $0.
+models:
+  openrouter/anthropic/claude-haiku-5.5:   {input: 0.10, output: 0.50}
+  openrouter/anthropic/claude-sonnet-5.5:  {input: 2.00, output: 10.00}
+  openrouter/openai/gpt-6-luna:            {input: 0.10, output: 0.50}
+  openrouter/deepseek/deepseek-v4.1-flash: {input: 0.05, output: 0.199}
+  openrouter/qwen/qwen4-35b-a3b:           {input: 0.024, output: 0.144}

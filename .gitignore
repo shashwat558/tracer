@@ -1,0 +1,25 @@
+# secrets
+.env
+*.env.local
+.hydradb/
+# vendored upstream repos (read-only references, never committed)
+vendor/
+# data, caches, runs (the MultiHop-RAG dataset is never committed)
+data/*
+!data/.gitkeep
+runs/
+alerts.jsonl
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+# node / web
+node_modules/
+web/dist/
+# misc
+.DS_Store
+.captain/worktrees/
