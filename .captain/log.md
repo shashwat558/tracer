@@ -28,3 +28,12 @@ Next action for you: review and merge PR #5 into main, then run /captain M2
 - 2026-12-14: Resumed. Slice 3 dispatched: TRA-10 (E3 make graph + stats + snapshot), TRA-11 (E6 seed + traverse).
 - 2026-12-14: TRA-10 (E3) PR #11 PASS (round 1), merged as 8bf6550; staging green (398). TRA-11 PR #10 in review round 2 (r1: id()-keyed index cache made tests flaky).
 - 2026-12-15: TRA-11 (E6) PR #10 PASS in review round 3 (r1: id()-keyed cache; r2: sources-as-entities broke publisher-only plans), merged. Slice 4: TRA-12 dispatched.
+- 2026-12-15: TRA-12 (E7) PR #12 PASS round 1, merged 27e29e9. M2 PROGRESS/CHALLENGES (#7-#11) 2bd0c06. Verification on staging: 455 unit, 9 integration, lint/typecheck clean, fresh rebuild 0 LLM calls, ask() in all 3 modes OK.
+
+## Final report (M2)
+Milestone: M2 Engine
+Staging PR: https://github.com/shashwat558/tracer/pull/13   Proovit: n/a (no staging URL until D1); local verification 6/6 checks passed, eval pending V2
+Merged: TRA-6, TRA-7, TRA-8, TRA-9, TRA-10, TRA-11, TRA-12
+Needs human: none (open decision: LLM provider/quota for full build + eval)
+Blocked / skipped: none
+Next action for you: merge PR #13 into main, decide the LLM route (Groq free or Gemini billing), then /captain M3
