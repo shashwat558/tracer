@@ -57,7 +57,14 @@ class MissingPricingError(LookupError):
 
 
 class StructuredOutputError(ValueError):
-    """The model's reply did not validate against the requested pydantic model."""
+    """The model's reply did not validate against the requested pydantic model.
+
+    ``results`` holds every attempt's :class:`LLMResult`, so callers can still count its tokens.
+    """
+
+    def __init__(self, message: str, results: Sequence[LLMResult] = ()) -> None:
+        super().__init__(message)
+        self.results = list(results)
 
 
 class QuotaExhausted(RuntimeError):
@@ -526,6 +533,37 @@ def _json_args(system: str | None, output: type[BaseModel], params: dict[str, An
     return {"system": _json_system(system, output), **params}
 
 
+def complete_json_usage(
+    prompt: str | Sequence[Mapping[str, Any]],
+    output: type[T],
+    *,
+    purpose: str,
+    model: str | None = None,
+    system: str | None = None,
+    run_id: str | None = None,
+    json_retries: int = 1,
+    **params: Any,
+) -> tuple[T, list[LLMResult]]:
+    """`complete_json`, also returning the :class:`LLMResult` of every attempt (for token accounting).
+
+    An invalid reply is evicted from the cache (so it is never replayed) and asked again up to
+    `json_retries` times, then StructuredOutputError (carrying the attempts' results) is raised.
+    """
+    args = _json_args(system, output, params)
+    results: list[LLMResult] = []
+    for attempt in range(json_retries + 1):
+        result = complete(prompt, purpose=purpose, model=model, run_id=run_id, **args)
+        results.append(result)
+        try:
+            return _parse(result.text, output), results
+        except ValidationError as exc:
+            evict(result.cache_key)
+            if attempt == json_retries:
+                message = f"{result.model} reply is not a valid {output.__name__}"
+                raise StructuredOutputError(message, results) from exc
+    raise AssertionError("unreachable")
+
+
 def complete_json(
     prompt: str | Sequence[Mapping[str, Any]],
     output: type[T],
@@ -542,16 +580,11 @@ def complete_json(
     An invalid reply is evicted from the cache (so it is never replayed) and asked again up to
     `json_retries` times, then StructuredOutputError is raised.
     """
-    args = _json_args(system, output, params)
-    for attempt in range(json_retries + 1):
-        result = complete(prompt, purpose=purpose, model=model, run_id=run_id, **args)
-        try:
-            return _parse(result.text, output)
-        except ValidationError as exc:
-            evict(result.cache_key)
-            if attempt == json_retries:
-                raise StructuredOutputError(f"{result.model} reply is not a valid {output.__name__}") from exc
-    raise AssertionError("unreachable")
+    value, _ = complete_json_usage(
+        prompt, output, purpose=purpose, model=model, system=system, run_id=run_id,
+        json_retries=json_retries, **params,
+    )  # fmt: skip
+    return value
 
 
 async def acomplete_json(

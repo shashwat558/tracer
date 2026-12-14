@@ -35,7 +35,7 @@ chunks = default_retriever().retrieve("question")   # list[Chunk], best first
 | Reranker | off by default; `--rerank` / `VECTOR_RERANK=1` reranks the fused top 30 with `Xenova/ms-marco-MiniLM-L-6-v2` (fastembed cross-encoder, CPU) | optional per the ticket; dev100 decides whether it is worth its latency |
 | top-k | `8` by default (`VECTOR_TOP_K`, or `k=` per call) | the 4/8/12 sweep on dev100 happens in V3 |
 | Determinism | every ranking breaks ties by corpus order (BM25, dense) or best rank then id (RRF) | same input, same output; covered by tests |
-| Answering | `ANSWER_MODEL` via `tracer.llm.complete_json`, prompt from `tracer/answer/prompt.py`, output `AnswerOutput` `{answer, path, citations, timeline, superseded}` | shared with the graph system; `path` stays empty for the baseline |
+| Answering | `tracer.answer.generate.answer_question` (one `ANSWER_MODEL` call, prompt and evidence budget from `tracer/answer/prompt.py`), output `AnswerOutput` `{answer, path, citations, timeline, superseded}` | shared with the graph system; the baseline passes its chunks and an empty path (see `benchmark/README.md`, "Answering") |
 
 Environment knobs: `VECTOR_EMBED_MODEL`, `VECTOR_RERANK_MODEL`, `VECTOR_TOP_K`, `VECTOR_DEPTH`,
 `VECTOR_RRF_K`, `VECTOR_RERANK`, `VECTOR_RERANK_DEPTH`, `EMBED_THREADS`.

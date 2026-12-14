@@ -64,3 +64,42 @@ articles; restore writes them as the new namespace's ledger and stamp, so a late
 namespace>` behaves as on the original (same articles and plan: nothing to insert). Without the sidecar
 the namespace is left unstamped and a resolved build into it is refused rather than guessed. FILE and
 OUT paths are relative to the repo root. Snapshots live under `data/` (gitignored).
+
+## Answering (`tracer.pipeline.ask`)
+
+The benchmark and the site call one function, `tracer.pipeline.ask(question, mode)`, with
+`mode` = `graph_multihop`, `graph_1hop` or `vector_rag`. It returns an `Answer`: `answer`, `path`
+(`[{from, relation, to, article_id, source, date}]`), `citations` (`[{article_id, passage}]`),
+`timeline` (`[{date, event, article_id}]`), `superseded`, plus `mode`, `fallback` / `fallback_reason`,
+`evidence` (the passages shown), `timings_ms` (`plan`, `retrieve`, `answer`, `total`), `tokens`
+(`input`, `output`), `cost_usd` and `llm_calls`.
+
+**Fairness.** All modes answer through `tracer/answer/` with the same `ANSWER_MODEL`, system prompt,
+instructions, output schema and parsing (`tracer.llm.complete_json_usage` into `AnswerOutput`), the same
+evidence budget (at most 8 passages, 8 graph paths and 3,000 estimated tokens for the whole evidence
+block, `tracer/answer/prompt.py`) and the same null rule. Only the evidence block differs: the graph modes
+show graph paths and the passages E6 quotes; `vector_rag` shows the retrieved chunks and `Graph paths:
+(none)`. The graph modes also make one `PLAN_MODEL` call; `vector_rag` makes none.
+
+**Null answer.** When the evidence does not answer the question, the answer is exactly
+`Insufficient information.` The prompt asks for it with a generic "say you don't know" rule (no rule
+keyed to question wording). With no evidence at all, no model call is made. Source: the official
+MultiHop-RAG repo, commit
+[`c1c1287`](https://github.com/yixuantt/MultiHop-RAG/blob/c1c1287aa60a94acf9c4d20c891c9cd611a0f6e8/qa_llama.py#L83-L86),
+`qa_llama.py` lines 83-86: *"If the provided information is insufficient to answer the question, respond
+'Insufficient Information'."* Its scorer, `qa_evaluate.py` (`has_intersection`), lowercases and compares
+whitespace-split words, so the case of "Information" does not matter. Replies that spell the null answer
+differently (case, final punctuation) are normalised to the exact string; nothing else about the answer
+text is rewritten.
+
+**Fallback (graph modes).** If the graph gives nothing to answer from, the question goes to BM25 over the
+corpus passages (E4's chunks and `BM25Index` over the same indexed text, top 8; never the dense
+retriever), so a graph mode is a graph system plus a lexical safety net. Reasons: `planner_default`
+(the planner's reply was invalid twice), `graph_error` (HydraDB unreadable), `no_seed`, `no_path`,
+`empty_evidence` (paths without a quotable passage). Every question appends one line to
+`runs/<run_id>/pipeline.jsonl` (mode, question id and hash, fallback and reason, timings, tokens), and
+`tracer.pipeline.fallback_stats(run_id)` returns per-mode counts, rate and reasons for V2.
+
+**Invented references.** Citations, timeline entries and superseded facts must name an `article_id` from
+the evidence shown, and path hops must match a shown hop; anything else is dropped, counted in
+`Answer.dropped` and logged.
