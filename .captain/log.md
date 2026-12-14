@@ -14,3 +14,17 @@ Merged: TRA-2, TRA-3, TRA-4, TRA-5
 Needs human: none
 Blocked / skipped: none
 Next action for you: review and merge PR #5 into main, then run /captain M2
+
+# Captain log: M2 Engine
+
+- 2026-12-13: M1 staging PR #5 merged by human (main fdc222c); TRA-2..5 moved to Done.
+- 2026-12-13: staging/m2-engine created (4e9fdee, plan). Slice 1 dispatched: TRA-6 (E1), TRA-7 (E4), TRA-8 (E5).
+- 2026-12-13: TRA-8 (E5) PR #6 review PASS (4-gram overlap with benchmark queries: 0), merged as 8ba40e1; staging green (70 tests). Merged before the rest of slice 1 since nothing else depends on it in this slice.
+- 2026-12-13: TRA-6 PR #7 review round 1 FAIL (half-insert resume, ExtractionError aborts build); worker fixed in 1d5fd72. Round-2 review and the TRA-7 worker were STOPPED (usage limit). Resume: start a fresh round-2 reviewer on PR #7; check TRA-7 worktree .claude/worktrees/agent-a84c81ab1cdd0f29e (branch captain/tra-7-vector-baseline) for pushed work, then re-dispatch.
+- 2026-12-13: TRA-6 (E1) PR #7 PASS in review round 3 (r1: half-insert resume, ExtractionError abort; r2: stale ledger after drop), merged as 927af6a; staging green (96 tests). Slice 2 dispatched: TRA-9 (E2). TRA-7 still building the embedding index. Free-tier limits recorded: flash-lite 15 RPM / 250K TPM / 500 RPD; LLM_MAX_RPM=14 set in .env.
+- 2026-12-13: TRA-7 (E4) PR #9 PASS, merged as 9f1be25; staging green (128 tests). Index: 16,045 chunks x 384 (fastembed bge-small, quantized ONNX); embedding build ~52 min on CPU, cached.
+- 2026-12-13: TRA-9 PR #8 review round 2 FAIL (judge quota inserts partial plan; stale stamp + --no-resolve lets mismatched build through). Worker was fixing when PAUSED by user (usage limit). Resume: SendMessage the TRA-9 worker (worktree .claude/worktrees/agent-a446b6b346a0ccffb, branch captain/tra-9-resolve) to finish round-2 fixes, then round-3 review (final). Then slice 3: TRA-10, TRA-11; slice 4: TRA-12.
+- 2026-12-14: TRA-9 (E2) PR #8 PASS in review round 3 (r1: extraction-quota partial plan; r2: judge-quota partial plan, stale stamp), merged. PAUSED here at user request (usage). Next: slice 3 TRA-10 + TRA-11, then TRA-12.
+- 2026-12-14: Resumed. Slice 3 dispatched: TRA-10 (E3 make graph + stats + snapshot), TRA-11 (E6 seed + traverse).
+- 2026-12-14: TRA-10 (E3) PR #11 PASS (round 1), merged as 8bf6550; staging green (398). TRA-11 PR #10 in review round 2 (r1: id()-keyed index cache made tests flaky).
+- 2026-12-15: TRA-11 (E6) PR #10 PASS in review round 3 (r1: id()-keyed cache; r2: sources-as-entities broke publisher-only plans), merged. Slice 4: TRA-12 dispatched.

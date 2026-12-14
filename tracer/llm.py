@@ -42,6 +42,7 @@ DEFAULT_SPEND_CAP_USD = 5.0
 MAX_RETRIES = 6
 BASE_BACKOFF_S = 2.0
 MAX_BACKOFF_S = 120.0
+DEFAULT_MAX_RETRY_WAIT_S = 120.0  # a 429 asking for longer than LLM_MAX_RETRY_WAIT_S raises QuotaExhausted
 RETRYABLE_STATUS = (429, 503)
 # litellm client args: always passed through, never part of the cache key
 CLIENT_ARGS = frozenset({"api_key", "api_base", "base_url", "timeout", "extra_headers"})
@@ -56,7 +57,25 @@ class MissingPricingError(LookupError):
 
 
 class StructuredOutputError(ValueError):
-    """The model's reply did not validate against the requested pydantic model."""
+    """The model's reply did not validate against the requested pydantic model.
+
+    ``results`` holds every attempt's :class:`LLMResult`, so callers can still count its tokens.
+    """
+
+    def __init__(self, message: str, results: Sequence[LLMResult] = ()) -> None:
+        super().__init__(message)
+        self.results = list(results)
+
+
+class QuotaExhausted(RuntimeError):
+    """A 429 asked us to wait longer than LLM_MAX_RETRY_WAIT_S (or named a daily quota): stop, don't sleep.
+
+    Callers keep what they cached so far and resume on the next run.
+    """
+
+    def __init__(self, message: str, retry_after_s: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
 
 
 @dataclass(frozen=True)
@@ -309,11 +328,27 @@ def server_retry_delay(exc: BaseException) -> float | None:
     return None
 
 
+def max_retry_wait_s() -> float:
+    return float(os.environ.get("LLM_MAX_RETRY_WAIT_S") or DEFAULT_MAX_RETRY_WAIT_S)
+
+
 def _backoff(exc: BaseException, attempt: int) -> float | None:
-    """Seconds to wait before retrying, or None if the error is not a retryable 429/503."""
-    if _status(exc) not in RETRYABLE_STATUS:
+    """Seconds to wait before retrying, or None if the error is not a retryable 429/503.
+
+    Raises QuotaExhausted (chained to `exc`) for a 429 whose server delay exceeds LLM_MAX_RETRY_WAIT_S,
+    or that names a per-day quota (Gemini's `quotaId` ends in `PerDay`): waiting would not help.
+    """
+    status = _status(exc)
+    if status not in RETRYABLE_STATUS:
         return None
     wait = server_retry_delay(exc)
+    if status == 429:
+        cap = max_retry_wait_s()
+        if wait is not None and wait > cap:
+            msg = f"429 asks for a {wait:.0f}s wait, over LLM_MAX_RETRY_WAIT_S={cap:.0f}"
+            raise QuotaExhausted(msg, wait) from exc
+        if "PerDay" in str(exc):
+            raise QuotaExhausted("429 on a per-day quota", wait) from exc
     if wait is None:
         wait = min(BASE_BACKOFF_S * 2**attempt, MAX_BACKOFF_S) * (1 + random.random() * 0.25)
     return wait + 0.5  # small margin past the server's window
@@ -498,6 +533,37 @@ def _json_args(system: str | None, output: type[BaseModel], params: dict[str, An
     return {"system": _json_system(system, output), **params}
 
 
+def complete_json_usage(
+    prompt: str | Sequence[Mapping[str, Any]],
+    output: type[T],
+    *,
+    purpose: str,
+    model: str | None = None,
+    system: str | None = None,
+    run_id: str | None = None,
+    json_retries: int = 1,
+    **params: Any,
+) -> tuple[T, list[LLMResult]]:
+    """`complete_json`, also returning the :class:`LLMResult` of every attempt (for token accounting).
+
+    An invalid reply is evicted from the cache (so it is never replayed) and asked again up to
+    `json_retries` times, then StructuredOutputError (carrying the attempts' results) is raised.
+    """
+    args = _json_args(system, output, params)
+    results: list[LLMResult] = []
+    for attempt in range(json_retries + 1):
+        result = complete(prompt, purpose=purpose, model=model, run_id=run_id, **args)
+        results.append(result)
+        try:
+            return _parse(result.text, output), results
+        except ValidationError as exc:
+            evict(result.cache_key)
+            if attempt == json_retries:
+                message = f"{result.model} reply is not a valid {output.__name__}"
+                raise StructuredOutputError(message, results) from exc
+    raise AssertionError("unreachable")
+
+
 def complete_json(
     prompt: str | Sequence[Mapping[str, Any]],
     output: type[T],
@@ -514,16 +580,11 @@ def complete_json(
     An invalid reply is evicted from the cache (so it is never replayed) and asked again up to
     `json_retries` times, then StructuredOutputError is raised.
     """
-    args = _json_args(system, output, params)
-    for attempt in range(json_retries + 1):
-        result = complete(prompt, purpose=purpose, model=model, run_id=run_id, **args)
-        try:
-            return _parse(result.text, output)
-        except ValidationError as exc:
-            evict(result.cache_key)
-            if attempt == json_retries:
-                raise StructuredOutputError(f"{result.model} reply is not a valid {output.__name__}") from exc
-    raise AssertionError("unreachable")
+    value, _ = complete_json_usage(
+        prompt, output, purpose=purpose, model=model, system=system, run_id=run_id,
+        json_retries=json_retries, **params,
+    )  # fmt: skip
+    return value
 
 
 async def acomplete_json(
@@ -577,3 +638,119 @@ class SelfGraphLLM:
             run_id=self.run_id,
             **self.params,
         )
+
+
+# --- embeddings ------------------------------------------------------------------------------------------
+
+EMBED_BATCH = 100  # Gemini's batchEmbedContents takes at most 100 texts per request
+
+
+def embed_cache_key(model: str, text: str, params: Mapping[str, Any]) -> str:
+    blob = json.dumps({"embed": model, "input": text, "params": params}, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _embed_cache_path(key: str) -> Path:
+    return data_dir() / "embed_cache" / "llm" / key[:2] / f"{key}.json"
+
+
+def _embed_cache_get(key: str) -> list[float] | None:
+    try:
+        return [float(x) for x in json.loads(_embed_cache_path(key).read_text())["embedding"]]
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+        return None
+
+
+def _embed_cache_put(key: str, vector: Sequence[float]) -> None:
+    path = _embed_cache_path(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"embedding": list(vector)}, f)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _embedding_vectors(response: Any, n: int) -> list[list[float]]:
+    data = list(getattr(response, "data", None) or [])
+    if len(data) != n:
+        raise ValueError(f"embedding response has {len(data)} vectors for {n} inputs")
+
+    def field(item: Any, name: str) -> Any:
+        return item[name] if isinstance(item, Mapping) else getattr(item, name)
+
+    data.sort(key=lambda item: int(field(item, "index") or 0))
+    return [[float(x) for x in field(item, "embedding")] for item in data]
+
+
+def _embed_batch(
+    model: str, texts: list[str], params: dict[str, Any], client: dict[str, Any], run: str
+) -> Any:
+    estimate, _ = compute_cost(model, sum(len(t) // 3 + 1 for t in texts), 0)
+    _reserve(model, estimate)
+    try:
+        attempt = 0
+        while True:
+            if wait := _throttle_wait():
+                time.sleep(wait)
+            start = time.perf_counter()
+            try:
+                response = litellm.embedding(model=model, input=texts, **params, **client)
+            except Exception as exc:
+                delay = _backoff(exc, attempt)
+                if delay is None or attempt >= _max_retries():
+                    raise
+                attempt += 1
+                time.sleep(delay)
+                continue
+            latency = time.perf_counter() - start
+            break
+    except BaseException:
+        _settle(estimate, 0.0)
+        raise
+    usage = getattr(response, "usage", None)
+    tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    cost, list_cost = compute_cost(model, tokens, 0)
+    _settle(estimate, cost)
+    key = hashlib.sha256("".join(embed_cache_key(model, t, params) for t in texts).encode()).hexdigest()
+    _log(run, "embed", LLMResult("", model, tokens, 0, cost, list_cost, latency, False, key))
+    return response
+
+
+def embed(
+    texts: Sequence[str],
+    *,
+    model: str,
+    run_id: str | None = None,
+    batch_size: int = EMBED_BATCH,
+    **params: Any,
+) -> list[list[float]]:
+    """Embed `texts` with a litellm embedding model (e.g. ``gemini/gemini-embedding-2``).
+
+    Each text is cached on disk under ``data/embed_cache/llm/`` keyed by (model, text, params), so only
+    misses are sent, in batches of `batch_size`. Pricing, spend cap, throttle, 429 backoff and the call
+    log work as for `complete`; each sent batch logs one line with purpose ``embed``.
+    """
+    compute_cost(model, 0, 0)  # fail fast on an unpriced model
+    model_params, client = _split(params)
+    keys = [embed_cache_key(model, t, model_params) for t in texts]
+    out: list[list[float] | None] = [_embed_cache_get(k) for k in keys]
+    run = current_run_id(run_id)
+    if any(v is not None for v in out):
+        key = hashlib.sha256("".join(k for k, v in zip(keys, out, strict=True) if v).encode()).hexdigest()
+        _log(run, "embed", LLMResult("", model, 0, 0, 0.0, None, 0.0, True, key))
+    missing = [i for i, v in enumerate(out) if v is None]
+    for b in range(0, len(missing), max(1, batch_size)):
+        idx = missing[b : b + max(1, batch_size)]
+        batch = [texts[i] for i in idx]
+        response = _embed_batch(model, batch, model_params, client, run)
+        for i, vector in zip(idx, _embedding_vectors(response, len(batch)), strict=True):
+            _embed_cache_put(keys[i], vector)
+            out[i] = vector
+    vectors = [v for v in out if v is not None]
+    if len(vectors) != len(texts):
+        raise RuntimeError(f"{len(texts) - len(vectors)} embeddings missing after the call")
+    return vectors

@@ -33,3 +33,23 @@ We still log token counts for every call, so cost per question can be shown at b
 ### 6. The benchmark dataset vanished from its official repo (2026-12-13, M1/F2)
 **Problem.** `make data` is meant to download MultiHop-RAG from its official GitHub repo. The repo's latest commit no longer has the `dataset/` folder; it was removed upstream in `33d3ad09`. Older commits do have it, but stored with Git LFS, so a normal "raw" download returns a 132-byte pointer file instead of the data.
 **Fix (`07f6934`, PR #1).** We pin the download to `3dd4d4e`, the last commit that still contains the dataset, and fetch the real files from GitHub's LFS media host. Each file is checked against the SHA-256 recorded in its LFS pointer, and validated (609 articles, 2,556 queries, four question types) in a temporary folder before it replaces anything. So anyone who clones the repo gets byte-for-byte the same data we benchmarked on, even if upstream changes again.
+
+### 7. The free tier is far smaller than the plan (2026-12-13, M2/E1)
+**Problem.** Extracting 20 articles took 189 LLM calls. All 609 would take about 6,800, and the Gemini free tier allows 500 requests a day for our model, so the full build would take about two weeks. Gemma 4 31B has a bigger daily quota but took 44 seconds per answer.
+**Status.** The build stops cleanly when the quota runs out and resumes from its cache, and we throttle below 15 requests a minute. Choosing a faster or paid route is an open human decision (see PROGRESS "Next").
+
+### 8. Resuming a build could leave a broken graph (2026-12-13/14, M2/E1–E2, `927af6a`, `cb59c5a`)
+**Problem.** HydraDB writes are auto-commit, so a crash halfway through an article leaves part of it behind. Reviewers found four ways a resumed build could quietly differ from a clean build: an article whose insert failed was skipped forever; stale "done" markers survived a dropped namespace; and entity merges were planned from only part of the data when the quota ran out during extraction or during the merge judge.
+**Fix.** A "done" ledger written only after an insert finishes, pruned against what is really in the graph. Every namespace is stamped with the exact merge plan it was built with. A build writes nothing unless its plan is complete, and refuses to touch a namespace built under a different plan. Each case was reproduced on real HydraDB and then shown to match a one-pass build exactly.
+
+### 9. SelfGraph's built-in entity resolution made wrong merges (2026-12-14, M2/E2, `cb59c5a`)
+**Problem.** Noisy aliases from the extractor ("league", "Baltimore", "World Series") made it fold MLB into the NFL and the Orioles into the city. Chained merges through a bare surname joined two different people.
+**Fix.** Our own resolver: generic name normalisation, aliases dropped when two unrelated names claim them, a guard against chaining different people, and a cheap cached LLM judge for close pairs. Every merge is a reversible `EntityMerge` record, and 50 samples are in `reports/entity_audit.md` for spot checks.
+
+### 10. HydraDB query quirks on the read side (2026-12-14/15, M2/E3–E6, `8bf6550`, `18bfe13`)
+**Problem.** HydraDB 0.5.0 rejects `count(...)`, list lookups (`UNWIND` before `MATCH`, `IN $list`), and is slow when a query is anchored only on the namespace. `algo.MSpaths` and `algo.degree` also return rows from other namespaces and older versions. A "retired" relation is often a restatement of the same fact, not a superseded one.
+**Fix.** Count on the client, use `UNION ALL` lookups anchored on ids, filter every path hop by namespace and version, and mark a hop superseded only when its relation was really invalidated.
+
+### 11. A cache keyed by Python's `id()` returned the wrong graph (2026-12-15, M2/E6, `18bfe13`)
+**Problem.** The graph index cache used `id(graph)`. Python reuses ids after objects are freed, so tests failed at random (2 runs in 10), and a long-running server could have served one graph's index for another.
+**Fix.** A weak-reference cache keyed on the graph object itself, with a 5-minute expiry and an explicit invalidation hook for the live loop.

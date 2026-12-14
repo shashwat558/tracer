@@ -40,13 +40,32 @@ Project **Tracer** (team Tracenews, TRA): https://linear.app/tracenews/project/t
 
 `.captain/config.md` and `AGENTS.md` (worker rules §6.4 + review checks §6.5) are written.
 
-## M1 Foundation ✅ on `staging/m1-foundation` (awaiting human merge into main)
+## M1 Foundation ✅ merged to main (`fdc222c`, 2026-12-13)
 - [x] F1 TRA-2 `tracer/llm.py`: disk cache, JSONL cost/latency log, pricing (unpriced = error), spend cap, 429/503 backoff, `LLM_MAX_RPM`, JSON-mode pydantic helper, SelfGraph adapter (`a00d1d1`, PR #2)
 - [x] F2 TRA-3 `make data` + loaders: article id `a_`+sha256(url)[:16], query id `q{index:04d}-{sha256(query)[:8]}`, evidence linked by url (`07f6934`, PR #1)
 - [x] F3 TRA-4 dev100/holdout splits, byte-identical on regeneration (`2e0debf`, PR #3)
 - [x] F4 TRA-5 paragraph chunker, `body[start:end] == text` verified on all 609 articles (`39d04e9`, PR #4)
 
+## M2 Engine ✅ on `staging/m2-engine` (awaiting human merge into main)
+- [x] E5 TRA-8 question planner (`8ba40e1`, PR #6)
+- [x] E1 TRA-6 SelfGraph extraction into HydraDB: per-article cache, ledger, `QuotaExhausted` (`927af6a`, PR #7)
+- [x] E4 TRA-7 vector baseline: BM25 + bge-small (fastembed, CPU) + RRF k=60, same chunks (`9f1be25`, PR #9)
+- [x] E2 TRA-9 entity resolution: normaliser, alias/abbreviation rules, cached LLM pair judge, plan stamps (`cb59c5a`, PR #8)
+- [x] E3 TRA-10 `make graph` from cache, `reports/graph_stats`, snapshot/restore (`8bf6550`, PR #11)
+- [x] E6 TRA-11 seeding + 1-hop/multi-hop traversal with superseded marking (`18bfe13`, PR #10)
+- [x] E7 TRA-12 shared answer module + `tracer.pipeline.ask` (3 modes) + BM25 fallback logging (`27e29e9`, PR #12)
+
+| What (M2, 20-article dev graph unless noted) | Value | When |
+|---|---|---|
+| Gemini free tier (AI Studio) | flash-lite: 15 RPM / 250K TPM / 500 RPD; Gemma 4 31B: 30 RPM / 16K TPM / 14.4K RPD (44 s per short JSON answer, frequent 503s) | 2026-12-13/15 |
+| Extraction, 20 articles | 189 calls, 182K in / 101K out tokens, 10.5 min, $0; projection for 609: ~6,800 calls, ~6.3 h of calls, ~14 days at 500 RPD | 2026-12-13 |
+| Entity resolution | 1,023 → 935 entities; 84 EntityMerge; judge 62 pairs (27 same), 6 calls total | 2026-12-14 |
+| Graph (from cache, 0 LLM calls, ~2 min) | 20 articles, 963 entity nodes, 1,088 current + 10 retired relations, 416 MENTIONS, avg degree 2.26; snapshot 3,706 nodes / 1,210 edges round-trips | 2026-12-14 |
+| Vector index | 16,045 chunks × 384 (bge-small ONNX), ~52 min one-off CPU build, cached; +150 MB venv | 2026-12-13 |
+| Graph retrieval latency (warm) | multi p50 65–118 ms; hops=1 p50 106–243 ms | 2026-12-15 |
+| `ask` live examples (flash-lite) | 3–16 s end to end; ~3.1K tokens in per graph answer, ~2K per vector answer | 2026-12-15 |
+
 ## Next
-1. Human gate: merge the M1 staging PR into main.
-2. `/captain M2` (Engine). E1 includes the `QuotaExhausted` fix from the TRA-2 review.
-3. Read your free-tier limits at https://aistudio.google.com/rate-limit (they are not in Google's public docs) so F1's throttle and the extraction-time estimate use real numbers.
+1. Human gate: merge the M2 staging PR into main.
+2. Human decision: answer/extraction model for the full build and evaluation (free tier is 500 requests/day; Gemma 4 31B too slow; options: Groq free tier, or Gemini billing after a cost estimate).
+3. `/captain M3` (Evaluation).
