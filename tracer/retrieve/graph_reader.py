@@ -104,7 +104,10 @@ class GraphReader(Protocol):
     namespace: str
 
     @property
-    def cache_key(self) -> str: ...
+    def cache_owner(self) -> object:
+        """The object the namespace index is cached on (held weakly): the graph connection, so a new
+        reader over the same graph reuses the index, and a dropped graph takes its index with it."""
+        ...
 
     async def entities(self) -> list[EntityRow]: ...
 
@@ -116,8 +119,11 @@ class GraphReader(Protocol):
         """Every stored version of each ``(src sid, relation id)``."""
         ...
 
-    async def publisher_articles(self, publishers: Sequence[str]) -> list[PublishedRow]:
-        """The articles of these publishers, oldest first."""
+    async def publisher_articles(
+        self, publishers: Sequence[str], *, newest_first: bool = False, limit: int = 150
+    ) -> list[PublishedRow]:
+        """The articles of these publishers by publication time (oldest or newest first), at most
+        ``limit`` per publisher."""
         ...
 
     async def evidence(self, rids: Sequence[str]) -> list[EvidenceRow]: ...
@@ -141,6 +147,14 @@ def cypher_string_list(values: Iterable[str]) -> str:
             raise ValueError(f"not a graph id: {v!r}")
         out.append("'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'")
     return "[" + ", ".join(out) + "]"
+
+
+def sort_published(rows: Iterable[PublishedRow], *, newest_first: bool = False) -> list[PublishedRow]:
+    """By publication time, oldest or newest first; undated rows last either way."""
+    dated = sorted(
+        (r for r in rows if r.published_at), key=lambda r: r.published_at or "", reverse=newest_first
+    )
+    return dated + [r for r in rows if not r.published_at]
 
 
 def _int(v: Any) -> int:
@@ -217,8 +231,8 @@ class HydraGraphReader:
         self.namespace = namespace or graph.namespace
 
     @property
-    def cache_key(self) -> str:
-        return f"{id(self.graph)}:{self.namespace}"
+    def cache_owner(self) -> object:
+        return self.graph
 
     async def _rows(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         result = await self.graph.run_cypher(query, {"ns": self.namespace, **(params or {})})
@@ -280,17 +294,21 @@ class HydraGraphReader:
             rows += await self._rows(" UNION ALL ".join(parts), params)
         return [edge_from_row(r) for r in rows]
 
-    async def publisher_articles(self, publishers: Sequence[str]) -> list[PublishedRow]:
-        part = (
+    async def publisher_articles(
+        self, publishers: Sequence[str], *, newest_first: bool = False, limit: int = 150
+    ) -> list[PublishedRow]:
+        order = "DESC" if newest_first else "ASC"
+        query = (
             "MATCH (a:Entity)-[r:RELATES]->(p:Entity {sid: $id}) WHERE NOT r.ns <> $ns "
             "AND r.etype = 'PUBLISHED_BY' AND r.is_current = true "
-            "RETURN a.sid AS article, p.sid AS publisher, r.event_time AS published_at"
+            "RETURN a.sid AS article, p.sid AS publisher, r.event_time AS published_at "
+            f"ORDER BY published_at {order} LIMIT {max(1, int(limit))}"
         )
         rows: list[dict[str, Any]] = []
-        for pub in dict.fromkeys(publishers):  # one query each, so the engine orders by date
-            rows += await self._rows(f"{part} ORDER BY published_at", {"id": pub})
+        for pub in dict.fromkeys(publishers):  # one query each, so the engine orders and limits by date
+            rows += await self._rows(query, {"id": pub})
         out = [PublishedRow(r["article"], r["publisher"], r.get("published_at")) for r in rows]
-        return sorted(out, key=lambda p: p.published_at or "")
+        return sort_published(out, newest_first=newest_first)[: max(1, int(limit))]
 
     async def evidence(self, rids: Sequence[str]) -> list[EvidenceRow]:
         part = (

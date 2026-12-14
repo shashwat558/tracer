@@ -14,16 +14,23 @@ costs no scan. Matching, best first:
 Sources (news outlets) match publisher nodes (targets of ``PUBLISHED_BY``): the same key (1.0), or the
 named outlet is the leading words of a publisher's name, e.g. "CNBC" for "CNBC | World Business News
 Leader" (0.8). The planner drops an entity whose name equals a named source, so every source is also tried
-as an ordinary entity: a publisher that is the subject of a question is not lost. Any seed that is a
+as an ordinary entity (always, not only when no publisher matches): an outlet that is the subject of a
+question, or that also appears in article text as an organisation, is not lost. Any seed that is a
 publisher node gets ``role="publisher"``.
+
+Cache: the index is held per graph connection (weakly, ``GraphReader.cache_owner``) and namespace, for
+``INDEX_TTL_S`` seconds. It does not watch the graph: a writer that adds articles (the live loop) must call
+``clear_index_cache(graph)`` after each write batch, or pass ``refresh=True`` to :func:`load_index`;
+otherwise new entities become seedable within the TTL.
 """
 
 from __future__ import annotations
 
 import time
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -194,24 +201,47 @@ def seed(plan: Plan, index: GraphIndex) -> list[Seed]:
     for ent in plan.entities:
         add(index.match_entity(ent.name, ent.type, ent.aliases))
     for source in plan.sources:
-        pubs = index.match_publisher(source)
-        add(pubs or index.match_entity(source, "Org"))
+        add(index.match_publisher(source))
+        add(index.match_entity(source, "Org"))
     return sorted(seeds.values(), key=lambda s: (s.role != "entity", -s.score, s.sid))
 
 
-_CACHE: dict[str, GraphIndex] = {}
+# graph connection (held weakly, so a dropped one frees its slot and its id can never alias another's)
+# -> namespace -> index
+_CACHE: weakref.WeakKeyDictionary[Any, dict[str, GraphIndex]] = weakref.WeakKeyDictionary()
 
 
 async def load_index(reader: GraphReader, *, ttl: float = INDEX_TTL_S, refresh: bool = False) -> GraphIndex:
-    """The namespace's :class:`GraphIndex`, cached per reader target and namespace for ``ttl`` seconds."""
-    key = reader.cache_key
-    cached = _CACHE.get(key)
+    """The namespace's :class:`GraphIndex`, cached per graph connection and namespace for ``ttl`` seconds.
+
+    ``refresh=True`` reloads it (call after writing to the namespace). An owner that cannot be weakly
+    referenced is never cached."""
+    owner = reader.cache_owner
+    try:
+        slot = _CACHE.setdefault(owner, {})
+    except TypeError:
+        return await GraphIndex.load(reader)
+    cached = slot.get(reader.namespace)
     if cached is not None and not refresh and time.monotonic() - cached.loaded_at < ttl:
         return cached
     index = await GraphIndex.load(reader)
-    _CACHE[key] = index
+    slot[reader.namespace] = index
     return index
 
 
-def clear_index_cache() -> None:
-    _CACHE.clear()
+def clear_index_cache(owner: Any = None, namespace: str | None = None) -> None:
+    """Forget cached indexes: all of them, one graph connection's, or one namespace of it."""
+    if owner is None:
+        _CACHE.clear()
+        return
+    target = owner.cache_owner if hasattr(owner, "cache_owner") else owner
+    try:
+        slot = _CACHE.get(target)
+    except TypeError:
+        return
+    if slot is None:
+        return
+    if namespace is None:
+        slot.clear()
+    else:
+        slot.pop(namespace, None)

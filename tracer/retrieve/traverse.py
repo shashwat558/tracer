@@ -64,6 +64,7 @@ MAX_HOPS = 3
 MAX_PATHS = 50
 MAX_EVIDENCE = 8
 MIN_PATH_COUNT = 10  # MSpaths paths per seed pair, at least (version duplicates count against it)
+MAX_PUBLISHER_ARTICLES = 30  # articles read for a question that names only an outlet
 MAX_RELATIONS = 150  # direct relations considered per question (hub seeds have hundreds)
 PASSAGE_CHARS = 280  # how far a passage may extend on each side of its quote, to a sentence boundary
 
@@ -217,13 +218,6 @@ class _Rel:
         return c * (SUPERSEDED_WEIGHT if self.superseded else 1.0)
 
 
-def collapse_versions(edges: Iterable[EdgeVersion]) -> dict[str, _Rel]:
-    by_rid: dict[str, list[EdgeVersion]] = defaultdict(list)
-    for e in edges:
-        by_rid[e.rid].append(e)
-    return {rid: _Rel.collapse(vs) for rid, vs in by_rid.items()}
-
-
 @dataclass
 class _Candidate:
     nodes: tuple[str, ...]
@@ -336,6 +330,7 @@ class _Run:
             order=next((tc.order for tc in plan.time_constraints if tc.order), None),
         )
         self.rels: dict[str, _Rel] = {}
+        self._versions: dict[str, set[EdgeVersion]] = defaultdict(set)  # every version seen, per relation
         self.evidence: dict[str, list[EvidenceRow]] = {}
         self.timings: dict[str, float] = {}
 
@@ -346,14 +341,25 @@ class _Run:
         finally:
             self.timings[name] = self.timings.get(name, 0.0) + round((time.perf_counter() - t) * 1000, 1)
 
+    def add_edges(self, edges: Iterable[EdgeVersion]) -> dict[str, _Rel]:
+        """Record edge versions and re-collapse their relations over **every** version seen so far, so a
+        relation one strategy saw live is never marked superseded because another walked only a retired
+        copy. Returns the touched relations."""
+        touched = set()
+        for e in edges:
+            self._versions[e.rid].add(e)
+            touched.add(e.rid)
+        out = {rid: _Rel.collapse(self._versions[rid]) for rid in touched}
+        self.rels.update(out)
+        return out
+
     # candidate generation
 
     async def one_hop(self, *, pin_articles: bool) -> list[_Candidate]:
         """The seeds' direct relations (not PUBLISHED_BY: outlets are handled as hints)."""
         entity_seeds = [s.sid for s in self.seeds if s.role == "entity"] or [s.sid for s in self.seeds]
         edges = await self._timed("edges", self.reader.edges_of(entity_seeds))
-        rels = {r.rid: r for r in collapse_versions(edges).values() if r.etype != PUBLISHED_BY}
-        self.rels.update(rels)
+        rels = {rid: r for rid, r in self.add_edges(edges).items() if r.etype != PUBLISHED_BY}
 
         def prior(r: _Rel) -> tuple[int, int, float, str]:
             both = r.src in self.hints.seeds and r.dst in self.hints.seeds
@@ -388,7 +394,7 @@ class _Run:
             ),
         )  # fmt: skip
         cands = dedupe_paths(raw)
-        walked = collapse_versions(e for p in raw for e in p.edges)
+        walked = self.add_edges(e for p in raw for e in p.edges)
 
         def prior(c: _Candidate) -> tuple[int, float]:
             return (len(c.rids), -sum(walked[r].confidence for r in c.rids) / len(c.rids))
@@ -398,8 +404,8 @@ class _Run:
         # current version may simply not have been returned (pathCount counts version duplicates).
         src = {e.rid: e.src for p in raw for e in p.edges}
         recheck = sorted({(src[r], r) for c in cands for r in c.rids if walked[r].superseded})
-        versions = await self._timed("versions", self.reader.versions(recheck)) if recheck else []
-        self.rels.update(collapse_versions([*versions, *(e for p in raw for e in p.edges)]))
+        if recheck:
+            self.add_edges(await self._timed("versions", self.reader.versions(recheck)))
         return cands
 
     async def load_evidence(self, rids: Sequence[str]) -> None:
@@ -530,22 +536,29 @@ class _Run:
                     end_offset=ev.end_offset,
                 )
             )  # fmt: skip
-        if by_date:
-            out.sort(key=lambda e: e.date or "9999", reverse=self.hints.order in ("later", "latest"))
+        if by_date:  # undated passages last, whichever way the dates run
+            newest = self.hints.order in ("later", "latest")
+            dated = sorted((e for e in out if e.date), key=lambda e: e.date or "", reverse=newest)
+            out = dated + [e for e in out if not e.date]
         return out
 
     async def publisher_articles(self) -> list[_Candidate]:
-        """Articles of the named outlets, oldest first (ordered by Cypher on the PUBLISHED_BY valid time),
-        each as a one-hop ``article -PUBLISHED_BY-> outlet`` candidate. Used when no entity seed exists."""
+        """Used when no entity seed exists: the named outlets' articles, read in date order by Cypher
+        (``ORDER BY`` the PUBLISHED_BY valid time, newest first when the plan asks for the latest, with a
+        ``LIMIT``), and their relations (MENTIONS and extracted facts) as one-hop candidates."""
         if not self.hints.publishers:
             return []
         pubs = sorted(self.hints.publishers)
-        rows = await self._timed("publisher_articles", self.reader.publisher_articles(pubs))
+        newest = self.hints.order in ("later", "latest")
+        rows = await self._timed(
+            "publisher_articles",
+            self.reader.publisher_articles(pubs, newest_first=newest, limit=MAX_PUBLISHER_ARTICLES),
+        )
         if not rows:
             return []
-        edges = await self._timed("edges", self.reader.edges_of([r.article for r in rows[:MAX_RELATIONS]]))
-        rels = {r.rid: r for r in collapse_versions(edges).values() if r.etype != PUBLISHED_BY}
-        self.rels.update(rels)
+        articles = [r.article for r in rows[:MAX_PUBLISHER_ARTICLES]]
+        edges = await self._timed("edges", self.reader.edges_of(articles))
+        rels = {rid: r for rid, r in self.add_edges(edges).items() if r.etype != PUBLISHED_BY}
         chosen = sorted(rels.values(), key=lambda r: (r.etype == MENTIONS, -r.confidence, r.rid))
         chosen = chosen[:MAX_RELATIONS]
         await self.load_evidence([r.rid for r in chosen])

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
@@ -21,9 +21,10 @@ from tracer.retrieve.graph_reader import (
     PublishedRow,
     RawPath,
     cypher_string_list,
+    sort_published,
 )
 from tracer.retrieve.planner import Plan, TimeConstraint
-from tracer.retrieve.seed import GraphIndex, seed
+from tracer.retrieve.seed import GraphIndex, clear_index_cache, load_index, seed
 from tracer.retrieve.traverse import (
     MAX_EVIDENCE,
     MAX_PATHS,
@@ -34,6 +35,14 @@ from tracer.retrieve.traverse import (
     passage_from,
     retrieve_graph,
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_index_cache() -> Iterator[None]:
+    clear_index_cache()
+    yield
+    clear_index_cache()
+
 
 # --- fake graph ---------------------------------------------------------------------------------------------
 
@@ -56,8 +65,8 @@ class FakeReader:
         self.calls: list[str] = []
 
     @property
-    def cache_key(self) -> str:
-        return f"fake:{id(self)}"
+    def cache_owner(self) -> object:
+        return self
 
     async def entities(self) -> list[EntityRow]:
         return self._entities
@@ -73,11 +82,12 @@ class FakeReader:
         want = set(edges)
         return [e for e in self._edges if (e.src, e.rid) in want]
 
-    async def publisher_articles(self, publishers: Sequence[str]) -> list[PublishedRow]:
-        self.calls.append("publisher_articles")
-        return sorted(
-            (p for p in self._published if p.publisher in publishers), key=lambda p: p.published_at or ""
-        )
+    async def publisher_articles(
+        self, publishers: Sequence[str], *, newest_first: bool = False, limit: int = 150
+    ) -> list[PublishedRow]:
+        self.calls.append(f"publisher_articles:{'desc' if newest_first else 'asc'}:{limit}")
+        rows = [p for p in self._published if p.publisher in publishers]
+        return sort_published(rows, newest_first=newest_first)[:limit]
 
     async def evidence(self, rids: Sequence[str]) -> list[EvidenceRow]:
         return [e for e in self._evidence if e.rid in rids]
@@ -358,7 +368,7 @@ def test_publisher_only_question_reads_the_outlets_articles() -> None:
         Plan.model_validate({"entities": [], "sources": ["Northwind Herald"], "question_type": "temporal"}),
         rd,
     )
-    assert "publisher_articles" in rd.calls and r.paths
+    assert "publisher_articles:asc:30" in rd.calls and r.paths
     assert {h.article_id for p in r.paths for h in p.hops} == {"a1"}
 
 
@@ -485,3 +495,96 @@ def test_hydra_reader_lookups_use_scalar_parameters() -> None:
     query, params = g.queries[0]
     assert "UNION ALL" in query and "$i39" in query and "relation:" not in query
     assert params["i0"] == "relation:0" and params["ns"] == "ns1"
+
+
+def test_index_cache_is_per_graph_object_and_can_be_invalidated() -> None:
+    import gc
+
+    async def go() -> None:
+        first = reader()
+        idx = await load_index(first)
+        assert await load_index(first) is idx  # cached
+        # A new graph (even one that reuses a freed object's id) never sees another graph's index.
+        del first
+        gc.collect()
+        for _ in range(20):
+            other = FakeReader([ent("org:solo", "Solo")], [])
+            assert set((await load_index(other)).entities) == {"org:solo"}
+            del other
+            gc.collect()
+        live = reader()
+        idx = await load_index(live)
+        live._entities = [*live._entities, ent("org:new", "Newco")]  # a writer adds an entity
+        assert "org:new" not in (await load_index(live)).entities
+        clear_index_cache(live)
+        assert "org:new" in (await load_index(live)).entities
+        assert "org:new" in (await load_index(live, refresh=True)).entities
+
+    asyncio.run(go())
+
+
+def test_sources_are_always_tried_as_entities_too() -> None:
+    ents = [*ENTS, ent("org:northwind-herald-co", "Northwind Herald Co")]  # same key as the outlet
+    idx = index_of(FakeReader(ents, EDGES, EVIDENCE, CHUNKS, [P1, P2]))
+    sids = {s.sid for s in seed(plan(sources=["Northwind Herald"]), idx)}
+    assert {"org:northwind-herald", "org:northwind-herald-co"} <= sids
+
+
+def test_a_relation_seen_live_is_never_superseded_by_a_retired_walk() -> None:
+    """one_hop sees the live version; MSpaths (and the version re-check) only the retired copy."""
+
+    class RetiredWalks(FakeReader):
+        async def paths(self, sids: Sequence[str], **kw: Any) -> list[RawPath]:
+            return [RawPath(("org:acme", "person:john-roe"), (EDGES[1],))]  # r:john-ceo revision 1, retired
+
+        async def versions(self, edges: Sequence[tuple[str, str]]) -> list[EdgeVersion]:
+            return []
+
+    rd = RetiredWalks(ENTS, EDGES, EVIDENCE, CHUNKS, [P1, P2])
+    r = run(plan(("Acme", "Org"), ("John Roe", "Person"), qtype="comparison"), rd, hops="multi")
+    assert "articles" in r.strategy and "paths" in r.strategy
+    john = [h for p in r.paths for h in p.hops if h.relation_id == "r:john-ceo"]
+    assert john and not any(h.superseded for h in john)
+
+
+def test_undated_evidence_comes_last_in_both_directions() -> None:
+    edges = [*EDGES, rel("r:acme-x", "org:acme", "OWNS", "org:gamma-fund")]
+    evs = [*EVIDENCE, ev("r:acme-x", "a_undated", "Acme owns Gamma Fund")]  # an article not in the index
+    rd = FakeReader(ENTS, edges, evs, CHUNKS, [P1, P2])
+    for order in ("earlier", "latest"):
+        tc = [{"phrase": "x", "order": order}]
+        r = run(plan(("Acme", "Org"), qtype="temporal", time_constraints=tc), rd, hops=1)
+        dates = [e.date for e in r.evidence]
+        assert None in dates and dates[-1] is None and dates.index(None) == len([d for d in dates if d])
+
+
+def test_publisher_articles_newest_first_with_a_limit() -> None:
+    rd = reader()
+    p = Plan.model_validate(
+        {
+            "entities": [],
+            "sources": ["Northwind Herald"],
+            "question_type": "temporal",
+            "time_constraints": [{"phrase": "latest", "order": "latest"}],
+        }
+    )
+    run(p, rd)
+    assert "publisher_articles:desc:30" in rd.calls
+    rows = [
+        PublishedRow("article:x", "p", None),
+        PublishedRow("article:a", "p", "2023"),
+        PublishedRow("article:b", "p", "2024"),
+    ]
+    assert [r.article for r in sort_published(rows, newest_first=True)] == [
+        "article:b",
+        "article:a",
+        "article:x",
+    ]
+    assert [r.article for r in sort_published(rows)] == ["article:a", "article:b", "article:x"]
+
+
+def test_hydra_publisher_articles_orders_and_limits_in_cypher() -> None:
+    g = _RecordingGraph([])
+    asyncio.run(HydraGraphReader(g).publisher_articles(["org:p"], newest_first=True, limit=7))
+    query, params = g.queries[0]
+    assert "ORDER BY published_at DESC LIMIT 7" in query and params == {"ns": "ns1", "id": "org:p"}
