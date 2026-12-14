@@ -27,3 +27,4 @@ Next action for you: review and merge PR #5 into main, then run /captain M2
 - 2026-12-14: TRA-9 (E2) PR #8 PASS in review round 3 (r1: extraction-quota partial plan; r2: judge-quota partial plan, stale stamp), merged. PAUSED here at user request (usage). Next: slice 3 TRA-10 + TRA-11, then TRA-12.
 - 2026-12-14: Resumed. Slice 3 dispatched: TRA-10 (E3 make graph + stats + snapshot), TRA-11 (E6 seed + traverse).
 - 2026-12-14: TRA-10 (E3) PR #11 PASS (round 1), merged as 8bf6550; staging green (398). TRA-11 PR #10 in review round 2 (r1: id()-keyed index cache made tests flaky).
+- 2026-12-15: TRA-11 (E6) PR #10 PASS in review round 3 (r1: id()-keyed cache; r2: sources-as-entities broke publisher-only plans), merged. Slice 4: TRA-12 dispatched.
