@@ -30,8 +30,30 @@ resolution, build into a fresh namespace (or drop the old one); ``--reinsert`` d
 
 With ``--no-resolve``, when the LLM quota runs out (``tracer.llm.QuotaExhausted``) the build stops
 starting new extractions, writes everything already extracted, prints how many articles remain and exits
-with code 75 (no traceback). The next run resumes from the cache. Stats and a from-cache rebuild target
-are E3 (TRA-10).
+with code 75 (no traceback). The next run resumes from the cache.
+
+**From-cache rebuild (E3, ``make graph``).** By default a build makes **no LLM calls**:
+
+- *Target set.* The target is the articles (``--limit`` / ``--offset``, else the whole corpus) that have a
+  complete, current entry in ``data/extract_cache``. Articles with no entry (or a stale one) are listed
+  with counts and skipped. This keeps E2's rule (a plan always covers every article in the target set),
+  because the target set *is* the cached articles; the skipped ones are simply not part of this graph.
+  Growing the cache later changes the target set and so the plan, so build the bigger graph into a fresh
+  namespace (``--fresh``), as for any other change of article set.
+- ``--allow-extract`` extracts the missing articles first (spends quota). On ``QuotaExhausted`` nothing is
+  written and the build exits 75; re-run to resume from the cache. It also allows judge calls.
+- *Judge.* The E2 pair judge reads only its per-pair verdict cache (``data/resolve_cache``). If any pair
+  under the cap has no cached verdict, the build refuses (exit 2) before any write and says how many
+  pairs are uncached; ``--allow-judge`` (or ``--allow-extract``) lets it ask the LLM.
+- *Proof.* The run's ``runs/<run_id>/calls.jsonl`` is read back at the end: every line must be a cache hit
+  (or there are none). The counts go into the stats.
+- ``--fresh`` drops the namespace first, after printing what it holds. Dropping deletes data, so it never
+  happens without the flag. Without it, a build into a non-empty namespace follows the stamp rules above.
+  The drop happens only after the cache and judge checks pass, so a refused build never empties a graph.
+- ``--stats-out PREFIX`` writes ``PREFIX.md`` / ``PREFIX.json`` (:mod:`tracer.graph.stats`) after a
+  successful build; the stats are always printed.
+
+Snapshots for deploy (``make graph-snapshot`` / ``make graph-restore``) are :mod:`tracer.graph.snapshot`.
 """
 
 from __future__ import annotations
@@ -55,6 +77,7 @@ from tracer.graph.extract import (
     ExtractRecord,
     article_text,
     extract_article,
+    load_cached,
     prompt_version,
 )
 from tracer.graph.facts import Resolver, identity, insert_args
@@ -70,7 +93,8 @@ from tracer.ingest.articles import Article, load_articles
 from tracer.llm import QuotaExhausted, current_run_id, data_dir, resolve_model, runs_dir
 
 EXIT_QUOTA = 75  # EX_TEMPFAIL: incomplete, re-run to resume
-EXIT_PLAN_MISMATCH = 2  # the namespace was built for other articles or under another resolution plan
+EXIT_REFUSED = 2  # refused before any write
+EXIT_PLAN_MISMATCH = EXIT_REFUSED  # the namespace was built for other articles or under another plan
 log = logging.getLogger("tracer.graph.build")
 
 ExtractFn = Callable[[Article], Awaitable[tuple[ExtractRecord, bool]]]
@@ -86,6 +110,7 @@ class BuildReport:
     failed: list[str] = field(default_factory=list)
     quota: str | None = None
     judge_unanswered: int = 0  # judge pairs with no verdict (skipped batches): nothing was written
+    judge_uncached: int = 0  # cache-only judge: pairs with no cached verdict (refused, nothing written)
     warnings: int = 0
     extract_s: float = 0.0
     wall_s: float = 0.0
@@ -374,6 +399,7 @@ async def build_resolved(
         report.extracted = len(fetched) - report.from_cache
         report.quota = f"judge: {judge_quota}" if judge_quota else None
         report.judge_unanswered = plan.judge.unanswered
+        report.judge_uncached = getattr(judge, "uncached", 0)
         log.warning("judge left %d of %d pairs unanswered: nothing inserted (verdicts so far are cached)",
                     plan.judge.unanswered, plan.judge.judged)  # fmt: skip
         return report, summary
@@ -457,21 +483,147 @@ def projection(report: BuildReport, stats: dict[str, Any], corpus_size: int) -> 
     }
 
 
-async def _run(args: argparse.Namespace) -> int:
+# --- from-cache rebuild (E3) ----------------------------------------------------------------------------
+
+
+@dataclass
+class CacheSplit:
+    """The target articles split by whether ``data/extract_cache`` has a current entry for them."""
+
+    cached: list[Article]
+    records: dict[str, ExtractRecord]
+    missing: list[Article]
+
+
+def split_cached(articles: Sequence[Article], *, model: str, prompt_ver: str) -> CacheSplit:
+    """Never extracts. A stale entry (other text, model or prompt version) counts as missing."""
+    cached: list[Article] = []
+    records: dict[str, ExtractRecord] = {}
+    missing: list[Article] = []
+    for article in articles:
+        if (record := load_cached(article, model=model, prompt_ver=prompt_ver)) is None:
+            missing.append(article)
+        else:
+            cached.append(article)
+            records[article.id] = record
+    return CacheSplit(cached, records, missing)
+
+
+def cache_only(records: dict[str, ExtractRecord]) -> ExtractFn:
+    """An ExtractFn that only returns cached records: it can never reach the LLM."""
+
+    async def extract(article: Article) -> tuple[ExtractRecord, bool]:
+        if (record := records.get(article.id)) is None:
+            raise ExtractionFailed(f"{article.id}: no cached extraction (pass --allow-extract)")
+        return record, True
+
+    return extract
+
+
+def llm_call_log(run_id: str) -> dict[str, Any]:
+    """Every LLM line this run logged (all purposes). ``fresh == 0`` proves the run made no LLM call."""
+    path = runs_dir() / run_id / "calls.jsonl"
+    lines = [json.loads(x) for x in path.read_text().splitlines() if x.strip()] if path.exists() else []
+    fresh = [x for x in lines if not x.get("cached")]
+    return {
+        "run_id": run_id,
+        "lines": len(lines),
+        "fresh": len(fresh),
+        "cached": len(lines) - len(fresh),
+        "zero_llm_calls": not fresh,  # every line a cache hit, or no line at all
+        "fresh_by_purpose": dict(Counter(str(x.get("purpose")) for x in fresh)),
+        "cost_usd": round(sum(float(x.get("cost_usd") or 0) for x in fresh), 6),
+    }
+
+
+async def judge_preflight(
+    records: Sequence[ExtractRecord], articles: Sequence[Article], judge: Any, max_judged: int
+) -> int:
+    """Plan resolution with a cache-only judge; return how many judged pairs have no cached verdict.
+
+    Runs before any namespace write (and before ``--fresh`` drops anything), so a refusal costs nothing.
+    """
+    texts = {a.id: article_text(a) for a in articles}
+    await plan_resolution(mentions_from(records), texts=texts, judge=judge, max_judged=max_judged)
+    return int(getattr(judge, "uncached", 0))
+
+
+def print_missing(missing: Sequence[Article], total: int, allow_extract: bool, show: int = 20) -> None:
+    if not missing:
+        return
+    ids = [a.id for a in missing]
+    listed = ", ".join(ids[:show]) + (f", ... ({len(ids) - show} more)" if len(ids) > show else "")
+    action = (
+        "extracting them first (--allow-extract: spends LLM quota)"
+        if allow_extract
+        else "skipping them; the graph is built from the cached articles only (--allow-extract to extract)"
+    )
+    print(
+        f"{len(missing)} of {total} target article(s) have no cached extraction: {action}\n  {listed}",
+        file=sys.stderr,
+    )
+
+
+async def _open_graph(namespace: str) -> Any:
     from selfgraph import HydraDBStore, SelfGraph
 
+    bolt = os.environ.get("HYDRADB_BOLT_URI", "bolt://127.0.0.1:7687")
+    store = HydraDBStore(bolt, auth=("neo4j", os.environ["HYDRADB_TOKEN"]))
+    return SelfGraph(store, namespace=namespace, resolver="default")
+
+
+async def _run(args: argparse.Namespace) -> int:
+    from tracer.graph.snapshot import holds_data
+    from tracer.graph.stats import graph_stats, now_iso, write_report
+
+    t0 = time.perf_counter()
     corpus = load_articles(Path(args.corpus))
-    articles = corpus[args.offset : args.offset + args.limit] if args.limit else corpus[args.offset :]
+    targets = corpus[args.offset : args.offset + args.limit] if args.limit else corpus[args.offset :]
     model = resolve_model(args.model, "extract")
     prompt_ver = prompt_version()
     run_id = current_run_id()
 
-    async def extract(article: Article) -> tuple[ExtractRecord, bool]:
+    split = split_cached(targets, model=model, prompt_ver=prompt_ver)
+    print_missing(split.missing, len(targets), args.allow_extract)
+    articles = list(targets) if args.allow_extract else split.cached
+    if not articles:
+        print("REFUSED: no target article has a cached extraction (pass --allow-extract)", file=sys.stderr)
+        return EXIT_REFUSED
+
+    async def extract_or_call(article: Article) -> tuple[ExtractRecord, bool]:
         return await extract_article(article, model=model, prompt_ver=prompt_ver, run_id=run_id)
 
-    bolt = os.environ.get("HYDRADB_BOLT_URI", "bolt://127.0.0.1:7687")
-    store = HydraDBStore(bolt, auth=("neo4j", os.environ["HYDRADB_TOKEN"]))
-    async with SelfGraph(store, namespace=args.namespace, resolver="default") as graph:
+    extract: ExtractFn = extract_or_call if args.allow_extract else cache_only(split.records)
+
+    allow_judge = args.allow_judge or args.allow_extract
+    judge = None
+    if not args.no_resolve and not args.no_llm_judge:
+        judge = LLMJudge(run_id=run_id, cache_only=not allow_judge)
+        if not allow_judge:  # so every target article is cached: plan now, refuse before any write
+            uncached = await judge_preflight(list(split.records.values()), articles, judge, args.max_judged)
+            if uncached:
+                print(
+                    f"REFUSED: {uncached} entity pair(s) have no cached judge verdict, so the plan would "
+                    f"need about {-(-uncached // judge.batch_size)} LLM judge call(s). Nothing was "
+                    "written. Pass --allow-judge to ask the LLM (or --no-llm-judge to skip the judge).",
+                    file=sys.stderr,
+                )
+                return EXIT_REFUSED
+
+    resolution: dict[str, Any] | None = None
+    stats: dict[str, Any] | None = None
+    stats_s = 0.0
+    async with await _open_graph(args.namespace) as graph:
+        if args.fresh:
+            held = await holds_data(graph, args.namespace)
+            if any(held.values()):
+                print(
+                    f"--fresh: dropping namespace {args.namespace!r} ({held['sources']} source(s), and its "
+                    "entities, relations, evidence and merge records)",
+                    file=sys.stderr,
+                )
+                dropped = await graph.drop_namespace()
+                print(f"--fresh: dropped {dropped.get('nodes')} node(s)", file=sys.stderr)
         ledger = Ledger.for_namespace(args.namespace)
         done, half_written = await completed_articles(graph, args.namespace, ledger)  # prunes the ledger
         existing = done | half_written
@@ -479,7 +631,6 @@ async def _run(args: argparse.Namespace) -> int:
             done = set()
         elif half := {a.id for a in articles} & half_written:
             log.warning("%d article(s) have a Source but no completion marker: inserting again", len(half))
-        resolution: dict[str, Any] | None = None
         try:
             if args.no_resolve:
                 report = await build_unresolved(
@@ -487,7 +638,6 @@ async def _run(args: argparse.Namespace) -> int:
                     concurrency=args.concurrency, done=done,
                 )  # fmt: skip
             else:
-                judge = None if args.no_llm_judge else LLMJudge(run_id=run_id)
                 report, resolution = await build_resolved(
                     articles, graph, extract=extract, ledger=ledger, existing=existing,
                     concurrency=args.concurrency, judge=judge, max_judged=args.max_judged, done=done,
@@ -495,14 +645,22 @@ async def _run(args: argparse.Namespace) -> int:
         except PlanMismatch as exc:
             print(f"REFUSED: {exc}", file=sys.stderr)
             return EXIT_PLAN_MISMATCH
+        build_s = time.perf_counter() - t0
+        code = exit_code(report)
+        if code == 0:
+            t1 = time.perf_counter()
+            stats = await graph_stats(graph, args.namespace)
+            stats_s = time.perf_counter() - t1
 
-    stats = call_stats(run_id)
+    calls = call_stats(run_id)
+    llm_log = llm_call_log(run_id)
     out = {
         "namespace": args.namespace,
         "model": model,
         "prompt_version": prompt_ver,
         "run_id": run_id,
         "articles": report.total,
+        "articles_skipped_no_cache": 0 if args.allow_extract else len(split.missing),
         "skipped_existing": report.skipped_existing,
         "extracted": report.extracted,
         "from_cache": report.from_cache,
@@ -512,16 +670,61 @@ async def _run(args: argparse.Namespace) -> int:
         "remaining": report.remaining,
         "extract_s": round(report.extract_s, 1),
         "wall_s": round(report.wall_s, 1),
-        "llm": stats,
+        "build_s": round(build_s, 1),
+        "llm": calls,
+        "llm_call_log": llm_log,
         "resolution": resolution,
-        "projection": projection(report, stats, len(corpus)),
+        "projection": projection(report, calls, len(corpus)),
     }
     print(json.dumps(out, indent=2))
+    if stats is not None:
+        skipped = [] if args.allow_extract else [a.id for a in split.missing]
+        stats = {
+            **stats,
+            "generated_at": now_iso(),
+            "articles_targeted": len(targets),
+            "articles_skipped": len(skipped),
+            "skipped_articles": skipped,
+            "resolution": (
+                {k: resolution.get(k) for k in ("plan", "merges_by_rule", "graph_merges", "judge")}
+                if resolution
+                else None
+            ),
+            "build": {
+                "build_s": round(build_s, 1),
+                "stats_s": round(stats_s, 1),
+                "inserted": report.inserted,
+                "skipped_existing": report.skipped_existing,
+                "llm": llm_log,
+            },
+        }
+        print(json.dumps({k: v for k, v in stats.items() if k != "skipped_articles"}, indent=2))
+        print(
+            f"LLM calls this run: {llm_log['fresh']} fresh, {llm_log['cached']} cached log line(s)"
+            + (" (zero LLM calls)" if llm_log["fresh"] == 0 else ""),
+            file=sys.stderr,
+        )
+        if args.stats_out:
+            header = (
+                f"Generated by `make graph` (`python -m tracer.graph.build`) into namespace "
+                f"`{args.namespace}` from the {stats['articles']} corpus article(s) with a cached extraction "
+                f"({len(skipped)} of the {len(targets)} targeted skipped: no cache entry yet). "
+            )
+            if skipped or len(targets) < len(corpus):
+                header += "This is a sample, not the full corpus."
+            for p in write_report(stats, Path(args.stats_out), header=header.strip()):
+                print(f"wrote {p}", file=sys.stderr)
     if report.quota:
         print(
             f"QUOTA EXHAUSTED ({report.quota}): {report.remaining} of {report.total} articles remain. "
             "Everything extracted or judged so far is cached and nothing was written; re-run the same "
             "command to resume.",
+            file=sys.stderr,
+        )
+    elif report.judge_uncached:
+        print(
+            f"REFUSED: {report.judge_uncached} pair(s) have no cached judge verdict; nothing was written. "
+            "Pass --allow-judge to ask the LLM.",
             file=sys.stderr,
         )
     elif report.judge_unanswered:
@@ -530,20 +733,22 @@ async def _run(args: argparse.Namespace) -> int:
             "Re-run to retry them (answered pairs are cached).",
             file=sys.stderr,
         )
-    return exit_code(report)
+    return code
 
 
 def exit_code(report: BuildReport) -> int:
-    """0 = done; 1 = some extraction or judge calls failed (a re-run retries them); 75 = quota: re-run to
-    resume."""
+    """0 = done; 1 = some extraction or judge calls failed (a re-run retries them); 2 = refused (a judge
+    verdict is not cached and judge calls are not allowed); 75 = quota: re-run to resume."""
     if report.quota:
         return EXIT_QUOTA
+    if report.judge_uncached:
+        return EXIT_REFUSED
     return 1 if report.failed or report.judge_unanswered else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0] if __doc__ else None)
-    p.add_argument("--limit", type=int, default=0, help="articles to build (0 = all)")
+    p.add_argument("--limit", type=int, default=0, help="articles to target (0 = all)")
     p.add_argument("--offset", type=int, default=0, help="skip this many articles first (corpus order)")
     p.add_argument("--namespace", default=os.environ.get("SELFGRAPH_NAMESPACE", "tracer"))
     p.add_argument("--corpus", default=str(data_dir() / "multihop_rag" / "corpus.json"))
@@ -553,6 +758,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--no-resolve", action="store_true", help="E1 behaviour: SelfGraph default resolver")
     p.add_argument("--no-llm-judge", action="store_true", help="resolve without the LLM pair judge")
     p.add_argument("--max-judged", type=int, default=int(os.environ.get("RESOLVE_MAX_JUDGED") or MAX_JUDGED))
+    p.add_argument(
+        "--allow-extract",
+        action="store_true",
+        help="extract target articles with no cache entry (spends LLM quota; also allows judge calls)",
+    )
+    p.add_argument("--allow-judge", action="store_true", help="ask the LLM judge for uncached pairs")
+    p.add_argument("--fresh", action="store_true", help="drop the namespace first (deletes its data)")
+    p.add_argument("--stats-out", default=None, help="write the stats to <prefix>.md and <prefix>.json")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     logging.getLogger("LiteLLM").setLevel(logging.WARNING)
