@@ -491,14 +491,27 @@ class LLMJudge:
     system prompt and exactly what the judge sees for the pair (type, both names, both context lines). Only
     pairs with no cached verdict are sent, batched in a stable order (type, then names), so adding articles
     re-pays only the new or changed pairs. tracer/llm.py's response cache sits underneath as before.
+
+    With ``cache_only=True`` (the E3 from-cache rebuild) it never calls the LLM: pairs with no cached
+    verdict are left unanswered and counted in ``self.uncached``, so the plan is incomplete and the build
+    refuses instead of spending quota.
     """
 
-    def __init__(self, *, model: str | None = None, run_id: str | None = None, batch_size: int = 25) -> None:
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        run_id: str | None = None,
+        batch_size: int = 25,
+        cache_only: bool = False,
+    ) -> None:
         self.model = model or os.environ.get("RESOLVE_MODEL") or resolve_model(None, "extract")
         self.run_id = current_run_id(run_id)
         self.batch_size = batch_size
+        self.cache_only = cache_only
         self.quota: str | None = None
         self.cached_pairs = 0
+        self.uncached = 0  # cache_only: pairs left unanswered because no verdict was cached
 
     def pair_key(self, pair: Pair, names: dict[Node, str], context: dict[Node, str]) -> str:
         a, b = (pair.type, pair.a), (pair.type, pair.b)
@@ -545,6 +558,9 @@ class LLMJudge:
         self.cached_pairs = len(out)
         todo = sorted((p for p in pairs if p not in out), key=lambda p: (p.type, names[(p.type, p.a)],
                                                                           names[(p.type, p.b)]))  # fmt: skip
+        if self.cache_only:
+            self.uncached = len(todo)
+            return out
         for start in range(0, len(todo), self.batch_size):
             batch = todo[start : start + self.batch_size]
             try:

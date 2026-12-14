@@ -2,7 +2,7 @@
 COMPOSE := docker compose -f deploy/docker-compose.yml --env-file .env
 
 .PHONY: dev db-up db-down db-logs db-ps roundtrip test test-integration lint typecheck \
-        data splits graph eval eval-full report live deploy
+        data splits graph graph-snapshot graph-restore eval eval-full report live deploy
 
 dev:            ## install Python deps
 	uv sync
@@ -35,7 +35,7 @@ lint:
 typecheck:
 	uv run mypy tracer
 
-data splits graph eval eval-full report:
+data splits graph graph-snapshot graph-restore eval eval-full report:
 	$(MAKE) -C benchmark $@
 
 live:           ## Phase 6: watchlist ingestion loop (not built yet)
