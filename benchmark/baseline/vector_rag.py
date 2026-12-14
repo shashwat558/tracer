@@ -14,32 +14,25 @@ import time
 from pathlib import Path
 
 from benchmark.harness.corpus import load_corpus
-from tracer import llm
-from tracer.answer.prompt import AnswerOutput, EvidenceItem, build_answer_prompt
+from tracer.answer.generate import answer_question
+from tracer.answer.prompt import AnswerOutput, EvidenceBlock, EvidenceItem
+from tracer.pipeline import chunk_evidence
 from tracer.retrieve.vector import RetrieverConfig, VectorRetriever, build_retriever
 
 
 def evidence_for(retriever: VectorRetriever, question: str, k: int | None = None) -> list[EvidenceItem]:
-    items = []
-    for n, chunk in enumerate(retriever.retrieve(question, k), start=1):
-        article = retriever.article(chunk)
-        items.append(
-            EvidenceItem(
-                id=f"E{n}",
-                text=chunk.text,
-                ref=chunk.chunk_id,
-                title=article.title if article else None,
-                source=article.source if article else None,
-                published_at=article.published_at if article else None,
-            )
-        )
-    return items
+    return chunk_evidence(retriever.retrieve(question, k), retriever.articles)
 
 
 def answer(question: str, retriever: VectorRetriever, *, k: int | None = None) -> AnswerOutput:
-    """Retrieve, then answer with ANSWER_MODEL and the shared prompt skeleton (through tracer.llm)."""
-    system, user = build_answer_prompt(question, evidence_for(retriever, question, k))
-    return llm.complete_json(user, AnswerOutput, purpose="answer", system=system)
+    """Retrieve, then answer through the shared answer module (same ANSWER_MODEL, prompt skeleton, output
+    parsing, evidence budget and null rule as the graph modes) with the chunks and an empty path.
+
+    The benchmark normally calls ``tracer.pipeline.ask(question, mode="vector_rag")``, which does the
+    same with the default retriever; this entry point takes any retriever (e.g. for a top-k sweep).
+    """
+    block = EvidenceBlock(passages=evidence_for(retriever, question, k), paths=[])
+    return answer_question(question, block).output
 
 
 def _dir_size(path: Path) -> int:

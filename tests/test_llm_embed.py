@@ -1,9 +1,8 @@
-"""tracer.llm.embed with litellm.embedding mocked out, plus the shared answer prompt skeleton."""
+"""tracer.llm.embed with litellm.embedding mocked out (the answer prompt tests are in test_answer.py)."""
 
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +11,6 @@ import litellm
 import pytest
 
 from tracer import llm
-from tracer.answer.prompt import INSUFFICIENT, AnswerOutput, EvidenceItem, build_answer_prompt
 from tracer.retrieve.embed import LiteLLMEmbedder, make_embedder
 
 MODEL = "gemini/gemini-embedding-2"
@@ -104,33 +102,3 @@ def test_litellm_embedder_routes_through_llm(fake: FakeEmbedding) -> None:
     assert isinstance(emb, LiteLLMEmbedder)
     assert emb.embed_documents(["ab", "c"]).shape == (2, 2)
     assert emb.embed_query("abc").tolist() == [3.0, 0.0]
-
-
-# --- answer prompt skeleton ----------------------------------------------------------------------------
-
-
-def test_answer_prompt_has_system_evidence_and_question() -> None:
-    evidence = [
-        EvidenceItem(
-            id="E1",
-            text="  Rates rose.  ",
-            title="Bank moves",
-            source="Example News",
-            published_at=datetime(2023, 10, 2, tzinfo=UTC),
-        ),
-        EvidenceItem(id="E2", text="Markets fell."),
-    ]
-    system, user = build_answer_prompt(" What happened? ", evidence)
-    assert INSUFFICIENT in system and "citations" in system
-    assert "[E1] Bank moves | Example News | 2023-10-02\nRates rose." in user
-    assert "[E2]\nMarkets fell." in user
-    assert user.endswith("Question: What happened?")
-    assert "(no evidence)" in build_answer_prompt("q", [])[1]
-
-
-def test_answer_output_schema_defaults() -> None:
-    out = AnswerOutput.model_validate({"answer": "Yes"})
-    empty: dict[str, object] = {"path": [], "citations": [], "timeline": [], "superseded": []}
-    assert out.model_dump() == {"answer": "Yes", **empty}
-    with pytest.raises(ValueError):
-        AnswerOutput.model_validate({"citations": ["E1"]})
