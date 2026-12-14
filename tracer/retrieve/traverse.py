@@ -9,7 +9,10 @@ shape, never by question wording:
   states it (its evidence). Articles from the publishers the question names, and articles that touch
   several seeds, rank first; publisher articles are read in date order straight from Cypher
   (``ORDER BY`` the ``PUBLISHED_BY`` valid time). Evidence is returned in date order, so the answerer can
-  compare what each outlet said and when.
+  compare what each outlet said and when. "Seed entities" are the ones the plan's entities matched. A
+  question that names only an outlet reads the outlet's own articles instead; an Org node that matches the
+  outlet's name only (the outlet as it appears in article text) adds its relations as a second tier, ranked
+  after them. If the outlet is not a publisher in the graph, that Org node is the subject and leads.
 - **inference / other / null** ("paths"): multi-source paths between all seeds with ``algo.MSpaths``
   (at most ``max_hops`` edges, both directions), scored by length and edge confidence. With fewer than two
   seeds, or no path, the seeds' direct relations are used instead ("one_hop").
@@ -100,6 +103,7 @@ class GraphPath(BaseModel):
     nodes: list[str]
     hops: list[Hop]
     score: float
+    tier: int = Field(default=0, description="0 = main strategy; 1 = supplementary, ranked after tier 0.")
 
     @property
     def superseded(self) -> bool:
@@ -223,6 +227,7 @@ class _Candidate:
     nodes: tuple[str, ...]
     rids: tuple[str, ...]
     article: str | None = None  # pinned article for one-hop article paths
+    tier: int = 0  # 0 = the question's main strategy; 1 = supplementary, ranked after every tier-0 path
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -355,9 +360,13 @@ class _Run:
 
     # candidate generation
 
-    async def one_hop(self, *, pin_articles: bool) -> list[_Candidate]:
+    async def one_hop(
+        self, *, pin_articles: bool, sids: Sequence[str] | None = None, tier: int = 0
+    ) -> list[_Candidate]:
         """The seeds' direct relations (not PUBLISHED_BY: outlets are handled as hints)."""
-        entity_seeds = [s.sid for s in self.seeds if s.role == "entity"] or [s.sid for s in self.seeds]
+        entity_seeds = list(sids or [])
+        if not entity_seeds:
+            entity_seeds = [s.sid for s in self.seeds if s.role == "entity"] or [s.sid for s in self.seeds]
         edges = await self._timed("edges", self.reader.edges_of(entity_seeds))
         rels = {rid: r for rid, r in self.add_edges(edges).items() if r.etype != PUBLISHED_BY}
 
@@ -373,9 +382,10 @@ class _Run:
             nodes = (start, r.dst if start == r.src else r.src)
             if pin_articles:  # one candidate per article that states the relation
                 arts = {e.article_id for e in self.evidence.get(r.rid, []) if e.article_id}
-                out += [_Candidate(nodes, (r.rid,), a) for a in sorted(arts)] or [_Candidate(nodes, (r.rid,))]
+                pinned = [_Candidate(nodes, (r.rid,), a, tier) for a in sorted(arts)]
+                out += pinned or [_Candidate(nodes, (r.rid,), None, tier)]
             else:
-                out.append(_Candidate(nodes, (r.rid,)))
+                out.append(_Candidate(nodes, (r.rid,), None, tier))
         return out
 
     async def multi_paths(self) -> list[_Candidate]:
@@ -456,7 +466,7 @@ class _Run:
         arts = {h.article_id for h in hops if h.article_id}
         if arts:  # an article that touches several seeds is worth more
             score *= 1 + 0.25 * (max(coverage.get(a, 1) for a in arts) - 1)
-        return GraphPath(nodes=list(cand.nodes), hops=hops, score=round(score, 4))
+        return GraphPath(nodes=list(cand.nodes), hops=hops, score=round(score, 4), tier=cand.tier)
 
     def rank(self, cands: Sequence[_Candidate]) -> list[GraphPath]:
         coverage: dict[str, set[str]] = defaultdict(set)
@@ -483,7 +493,7 @@ class _Run:
                 continue
             built.add(hops)
             paths.append(p)
-        paths.sort(key=lambda p: (-p.score, len(p.hops), [h.relation_id for h in p.hops]))
+        paths.sort(key=lambda p: (p.tier, -p.score, len(p.hops), [h.relation_id for h in p.hops]))
         return paths[: self.max_paths]
 
     def _named(self, article_id: str | None) -> bool:
@@ -493,6 +503,7 @@ class _Run:
     async def select_evidence(self, paths: Sequence[GraphPath], *, by_date: bool) -> list[Evidence]:
         """Passages for the top paths: one per distinct article first, then more, capped and deduped."""
         picks: list[tuple[Hop, EvidenceRow]] = []
+        tier_of: dict[int, int] = {}
         for p in paths:
             for h in p.hops:
                 rows = [e for e in self.evidence.get(h.relation_id, []) if e.quote]
@@ -500,8 +511,10 @@ class _Run:
                     rows = [e for e in rows if e.article_id == h.article_id] or rows
                 if ev := _best_evidence(rows, self.index, self.hints):
                     picks.append((h, ev))
-        if self.hints.publishers:  # the named outlets' passages first (stable, so path order holds within)
-            picks.sort(key=lambda pick: not self._named(pick[1].article_id))
+                    tier_of[id(h)] = p.tier
+        # Main-strategy passages before supplementary ones; within a tier the named outlets' first (stable,
+        # so path order holds inside each group).
+        picks.sort(key=lambda pick: (tier_of[id(pick[0])], not self._named(pick[1].article_id)))
         first_pass: list[tuple[Hop, EvidenceRow]] = []
         rest: list[tuple[Hop, EvidenceRow]] = []
         seen_articles: set[str | None] = set()
@@ -596,11 +609,20 @@ async def retrieve_graph(
 
     run = _Run(reader, index, plan, seeds, mode, max_paths, max(1, min(max_hops, MAX_HOPS)), max_evidence)
     articles_first = qtype in ("comparison", "temporal")
-    has_entities = any(s.role == "entity" for s in seeds)
+    # Plan entities lead; an Org node matched only from a named source (an outlet that also appears in
+    # article text) is secondary, unless the outlet is not a publisher here (then it is the subject).
+    plan_entities = [s.sid for s in seeds if s.role == "entity" and s.origin == "entity"]
+    source_entities = [s.sid for s in seeds if s.role == "entity" and s.origin == "source"]
     cands: list[_Candidate] = []
     strategy = []
     if articles_first:
-        cands += await (run.one_hop(pin_articles=True) if has_entities else run.publisher_articles())
+        if plan_entities:
+            cands += await run.one_hop(pin_articles=True, sids=plan_entities)
+        elif run.hints.publishers:
+            cands += await run.publisher_articles()
+        if source_entities:
+            secondary = bool(plan_entities or run.hints.publishers)
+            cands += await run.one_hop(pin_articles=True, sids=source_entities, tier=int(secondary))
         strategy.append("articles")
         if mode == "multi" and (multi := await run.multi_paths()):
             cands += multi

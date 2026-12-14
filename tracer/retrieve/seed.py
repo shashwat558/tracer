@@ -18,10 +18,15 @@ as an ordinary entity (always, not only when no publisher matches): an outlet th
 question, or that also appears in article text as an organisation, is not lost. Any seed that is a
 publisher node gets ``role="publisher"``.
 
+A seed's ``origin`` says whether a plan entity matched it (``"entity"``) or only a named source
+(``"source"``). Traversal treats source-only Org nodes as secondary: for a question that names only an
+outlet, the outlet's own articles come first (see :mod:`tracer.retrieve.traverse`).
+
 Cache: the index is held per graph connection (weakly, ``GraphReader.cache_owner``) and namespace, for
-``INDEX_TTL_S`` seconds. It does not watch the graph: a writer that adds articles (the live loop) must call
-``clear_index_cache(graph)`` after each write batch, or pass ``refresh=True`` to :func:`load_index`;
-otherwise new entities become seedable within the TTL.
+``INDEX_TTL_S`` seconds. It does not watch the graph. ``clear_index_cache(graph)`` only drops the indexes
+held for that graph object, so a writer on its own SelfGraph connection (the M4 live loop) should call
+``clear_index_cache(namespace=ns)`` after each write batch, which drops that namespace's index for every
+connection in this process. Readers in another process rely on the TTL (or ``load_index(refresh=True)``).
 """
 
 from __future__ import annotations
@@ -50,6 +55,7 @@ class Seed(BaseModel):
     name: str
     type: str
     role: Literal["entity", "publisher"] = "entity"
+    origin: Literal["entity", "source"] = "entity"  # matched from plan.entities, or only from plan.sources
     matched: str  # the plan text that matched
     via: Via
     score: float
@@ -193,16 +199,18 @@ def seed(plan: Plan, index: GraphIndex) -> list[Seed]:
     """Seeds for a plan: its entities and its sources, one Seed per graph node (the best match wins)."""
     seeds: dict[str, Seed] = {}
 
-    def add(found: list[Seed]) -> None:
+    def add(found: list[Seed], origin: Literal["entity", "source"]) -> None:
         for s in found:
-            if s.sid not in seeds or seeds[s.sid].score < s.score:
-                seeds[s.sid] = s
+            have = seeds.get(s.sid)
+            best = s if have is None or have.score < s.score else have
+            from_entity = origin == "entity" or (have is not None and have.origin == "entity")
+            seeds[s.sid] = best.model_copy(update={"origin": "entity" if from_entity else "source"})
 
     for ent in plan.entities:
-        add(index.match_entity(ent.name, ent.type, ent.aliases))
+        add(index.match_entity(ent.name, ent.type, ent.aliases), "entity")
     for source in plan.sources:
-        add(index.match_publisher(source))
-        add(index.match_entity(source, "Org"))
+        add(index.match_publisher(source), "source")
+        add(index.match_entity(source, "Org"), "source")
     return sorted(seeds.values(), key=lambda s: (s.role != "entity", -s.score, s.sid))
 
 
@@ -230,9 +238,14 @@ async def load_index(reader: GraphReader, *, ttl: float = INDEX_TTL_S, refresh: 
 
 
 def clear_index_cache(owner: Any = None, namespace: str | None = None) -> None:
-    """Forget cached indexes: all of them, one graph connection's, or one namespace of it."""
+    """Forget cached indexes: all of them; one namespace for every connection (``namespace=`` alone, the
+    hook for writers); one graph connection's; or one namespace of one connection."""
     if owner is None:
-        _CACHE.clear()
+        if namespace is None:
+            _CACHE.clear()
+        else:
+            for per_ns in list(_CACHE.values()):
+                per_ns.pop(namespace, None)
         return
     target = owner.cache_owner if hasattr(owner, "cache_owner") else owner
     try:

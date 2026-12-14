@@ -588,3 +588,60 @@ def test_hydra_publisher_articles_orders_and_limits_in_cypher() -> None:
     asyncio.run(HydraGraphReader(g).publisher_articles(["org:p"], newest_first=True, limit=7))
     query, params = g.queries[0]
     assert "ORDER BY published_at DESC LIMIT 7" in query and params == {"ns": "ns1", "id": "org:p"}
+
+
+def _outlet_also_an_org() -> FakeReader:
+    """Northwind Herald is a publisher (article a1) and, separately, an Org node named in a2's text."""
+    ents = [*ENTS, ent("org:northwind-herald-co", "Northwind Herald Co")]  # same key as the outlet
+    edges = [*EDGES, rel("r:nw-sued", "org:northwind-herald-co", "SUED", "org:acme")]
+    evs = [*EVIDENCE, ev("r:nw-sued", "a2", "Northwind Herald Co sued Acme")]
+    return FakeReader(ents, edges, evs, CHUNKS, [P1, P2])
+
+
+def test_sources_only_question_reads_the_outlet_first_even_when_it_is_also_an_org() -> None:
+    rd = _outlet_also_an_org()
+    for qtype in ("comparison", "temporal"):
+        p = Plan.model_validate({"entities": [], "sources": ["Northwind Herald"], "question_type": qtype})
+        r = run(p, rd, hops=1)
+        origins = {s.sid: (s.role, s.origin) for s in r.seeds}
+        assert origins["org:northwind-herald-co"] == ("entity", "source")
+        assert r.strategy == "articles" and any(c.startswith("publisher_articles") for c in rd.calls)
+        tiers = [p.tier for p in r.paths]
+        assert tiers == sorted(tiers) and tiers[0] == 0 and 1 in tiers  # the Org node's facts come after
+        assert r.paths[0].hops[0].publisher == "Northwind Herald"
+        assert r.evidence[0].publisher == "Northwind Herald" and r.evidence[0].article_id == "a1"
+
+
+def test_an_outlet_that_is_not_a_publisher_is_the_subject() -> None:
+    p = Plan.model_validate({"entities": [], "sources": ["Gamma Fund"], "question_type": "temporal"})
+    r = run(p, reader(), hops=1)
+    assert [(s.sid, s.role, s.origin) for s in r.seeds] == [("org:gamma-fund", "entity", "source")]
+    assert r.paths and all(p.tier == 0 for p in r.paths)
+    assert {h.relation for p in r.paths for h in p.hops} == {"BOARD_MEMBER_OF"}
+
+
+def test_plan_entities_lead_and_an_entity_named_as_a_source_too_stays_an_entity() -> None:
+    rd = _outlet_also_an_org()
+    p = plan(
+        ("Acme", "Org"), ("John Roe", "Person"), qtype="comparison", sources=["Northwind Herald", "Acme Corp"]
+    )
+    seeds = {s.sid: s.origin for s in seed(p, index_of(rd))}
+    assert seeds["org:acme"] == "entity" and seeds["org:northwind-herald-co"] == "source"
+    r = run(p, rd, hops=1)
+    tiers = [x.tier for x in r.paths]
+    assert tiers == sorted(tiers) and tiers[0] == 0
+    # The outlet-as-Org fact is also one of Acme's own relations, so it stays in the main tier (deduped).
+    sued = [x for x in r.paths if x.hops[0].relation == "SUED"]
+    assert len(sued) == 1 and sued[0].tier == 0
+
+
+def test_clear_index_cache_by_namespace_reaches_every_connection() -> None:
+    async def go() -> None:
+        a, b = reader(), reader()
+        ia, ib = await load_index(a), await load_index(b)
+        clear_index_cache(namespace="other-ns")
+        assert await load_index(a) is ia and await load_index(b) is ib
+        clear_index_cache(namespace="fake")
+        assert await load_index(a) is not ia and await load_index(b) is not ib
+
+    asyncio.run(go())
